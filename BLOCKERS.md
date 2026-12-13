@@ -195,3 +195,23 @@ expensive end of the curve, and autostart must still never delete.
 - **Symlink could pass the idle check** via its target's metadata and then be
   deleted. Covered by `symlink_cannot_pass_the_idle_check`.
 - **Byte-at-a-time hash** cost ~40% of pack time. Replaced; pack 0.65 -> 0.53 s.
+
+## Open defect: the shim can exec itself
+
+`real_cargo()` identifies the installed shim by comparing inodes. That works
+when the shim is a symlink to the binary being run, but not when the running
+binary is a *different copy* of it — e.g. a `target/release/cargo-compact`
+copied to `/tmp/cc-bin` while `~/.local/bin/cargo` symlinks to a separate
+install. The inodes differ, the shim is taken for the real cargo, and
+`cargo-compact run` execs the shim, which execs the shim, which hangs with
+no output until something times out.
+
+Measured: `cc-bin run` in a directory with no `Cargo.toml` spun a second
+`cc-bin run` and sat until `timeout 25` killed it. `cc-bin restore` in the same
+directory exited instantly, because it never reaches `real_cargo()`.
+
+**Fix must preserve:** a shim invoked as `cargo` still has to find the real
+toolchain. Suggested identity check: resolve both paths and compare resolved
+targets, and refuse to exec any candidate whose resolved path equals the
+running binary — recursing is never the right answer, so a candidate that
+resolves to us should be skipped rather than used.
