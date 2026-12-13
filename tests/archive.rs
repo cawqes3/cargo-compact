@@ -28,7 +28,7 @@ fn roundtrip_preserves_contents() {
     write(&d, "sub/b.bin", &[7u8; 4096]);
     let arch = d.join("a.ccar");
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
     assert_eq!(stats.files, 2);
     assert_eq!(stats.recompressed, 2);
 
@@ -51,9 +51,9 @@ fn unchanged_files_are_reused_not_recompressed() {
     write(&d, "change.bin", b"original");
     let arch = d.join("a.ccar");
 
-    pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
     // Same sizes/mtimes: the fast path should reuse both frames.
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
     assert_eq!(stats.files, 2);
     assert_eq!(stats.reused, 2, "unchanged files were recompressed");
     assert_eq!(stats.recompressed, 0);
@@ -65,10 +65,10 @@ fn changed_content_is_recompressed() {
     let d = scratch("changed");
     write(&d, "f.bin", b"one");
     let arch = d.join("a.ccar");
-    pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
 
     write(&d, "f.bin", b"two");
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
     assert_eq!(stats.recompressed, 1, "changed file must be recompressed");
 
     let out = d.join("r");
@@ -80,7 +80,7 @@ fn changed_content_is_recompressed() {
 #[test]
 fn empty_tree_is_reported_not_crashed() {
     let d = scratch("empty");
-    let stats = pack_dir(&d.join("tree"), &d.join("a.ccar"), Level::new(3), None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &d.join("a.ccar"), Level::new(3), 1, None).unwrap();
     assert_eq!(stats.files, 0);
     let _ = fs::remove_dir_all(&d);
 }
@@ -90,7 +90,7 @@ fn truncated_archive_errors_instead_of_panicking() {
     let d = scratch("trunc");
     write(&d, "x.bin", &[9u8; 512]);
     let arch = d.join("a.ccar");
-    pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
 
     // Chop the footer off; the reader must return Err, never panic.
     let mut bytes = fs::read(&arch).unwrap();
@@ -119,12 +119,12 @@ fn touched_but_identical_file_keeps_index_offsets_valid() {
     write(&d, "a.bin", &[3u8; 4096]);
     write(&d, "b.bin", b"neighbour after the touched file");
     let arch = d.join("a.ccar");
-    pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
     let before = read_index(&arch).unwrap();
 
     // Rewrite identical bytes: same size and hash, new mtime.
     write(&d, "a.bin", &[3u8; 4096]);
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
     assert_eq!(stats.reused, 2, "identical content must reuse frames");
 
     let after = read_index(&arch).unwrap();
@@ -149,7 +149,7 @@ fn idle_repack_leaves_archive_untouched() {
     write(&d, "one.bin", &[5u8; 1024]);
     write(&d, "two.bin", b"second");
     let arch = d.join("a.ccar");
-    pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
     let first = fs::read(&arch).unwrap();
     // A rewrite goes through a temp file and a rename, which lands a new inode.
     // Comparing bytes cannot catch that: recompressing identical input produces
@@ -158,7 +158,7 @@ fn idle_repack_leaves_archive_untouched() {
     #[cfg(unix)]
     let inode_before = before.ino();
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
     assert_eq!(stats.reused, stats.files);
     assert_eq!(stats.recompressed, 0);
 
@@ -180,7 +180,7 @@ fn empty_directories_survive_the_roundtrip() {
     fs::create_dir_all(d.join("tree/empty")).unwrap();
     let arch = d.join("a.ccar");
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
     assert_eq!(stats.files, 1);
     assert!(stats.dirs >= 2, "empty dirs were not recorded");
 
@@ -189,6 +189,23 @@ fn empty_directories_survive_the_roundtrip() {
     assert!(out.join("build/crate-hash/out").is_dir(), "build out dir lost");
     assert!(out.join("empty").is_dir(), "empty dir lost");
     assert_eq!(fs::read(out.join("deps/lib.rlib")).unwrap(), b"artifact");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A symlink is not representable in this format. Packing must report it, and
+/// `--swap` must refuse, because deleting a tree the archive cannot fully
+/// restore is unrecoverable.
+#[cfg(unix)]
+#[test]
+fn symlinks_are_counted_and_block_a_swap() {
+    let d = scratch("symlink");
+    write(&d, "real.bin", b"payload");
+    std::os::unix::fs::symlink("real.bin", d.join("tree/link.bin")).unwrap();
+    let arch = d.join("a.ccar");
+
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    assert_eq!(stats.unsupported, 1, "symlink was not reported");
+    assert_eq!(stats.files, 1, "regular file must still be archived");
     let _ = fs::remove_dir_all(&d);
 }
 

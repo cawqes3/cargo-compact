@@ -86,8 +86,8 @@ fn pack_cmd(t: &Path, _profile: &str, a: &Args, f: &Flags) -> ExitCode {
         Ok(s) => {
             if f.json() {
                 println!(
-                    "{{\"files\":{},\"reused\":{},\"recompressed\":{},\"packed_bytes\":{}}}",
-                    s.files, s.reused, s.recompressed, s.archive_bytes
+                    "{{\"files\":{},\"dirs\":{},\"reused\":{},\"recompressed\":{},\"unsupported\":{},\"packed_bytes\":{}}}",
+                    s.files, s.dirs, s.reused, s.recompressed, s.unsupported, s.archive_bytes
                 );
             } else if !f.quiet() {
                 let removed = if f.swap() { "; target/ removed" } else { "" };
@@ -100,6 +100,12 @@ fn pack_cmd(t: &Path, _profile: &str, a: &Args, f: &Flags) -> ExitCode {
                     s.reused,
                     s.recompressed
                 );
+                if s.unsupported > 0 {
+                    println!(
+                        "warning: {} entries (symlinks or special files) were not archived",
+                        s.unsupported
+                    );
+                }
             }
             ExitCode::SUCCESS
         }
@@ -125,26 +131,31 @@ fn unpack_cmd(t: &Path, _profile: &str, f: &Flags) -> ExitCode {
 }
 
 fn doctor_cmd(t: &Path, profile: &str, f: &Flags) -> ExitCode {
-    let zstd = which("zstd");
-    let tar = which("tar");
     let deps = t.join(profile_dir(profile)).join("deps");
     let n = std::fs::read_dir(&deps).map(|d| d.count()).unwrap_or(0);
+    let archive = archive_path(t);
+    // Compression is in-process and always available, so the useful questions
+    // are "is there an archive" and "how big is it", not "is tar installed".
+    let stored = std::fs::metadata(&archive).ok().map(|m| m.len());
+    let stored_json = stored.map(|b| b.to_string()).unwrap_or_else(|| "null".into());
     if f.json() {
         println!(
-            "{{\"target_dir\":\"{}\",\"profile\":\"{}\",\"deps_files\":{},\"zstd\":{},\"tar\":{},\"threads\":{}}}",
+            "{{\"target_dir\":\"{}\",\"profile\":\"{}\",\"deps_files\":{},\"archive\":\"{}\",\"archive_bytes\":{},\"threads\":{}}}",
             escape_path(t),
             profile,
             n,
-            zstd,
-            tar,
+            escape_path(&archive),
+            stored_json,
             default_threads()
         );
     } else {
         println!("target dir : {}", t.display());
         println!("profile    : {profile}");
         println!("deps files : {n}");
-        println!("zstd       : {}", if zstd { "found" } else { "MISSING (sweep only)" });
-        println!("tar        : {}", if tar { "found" } else { "MISSING (no packing)" });
+        match stored {
+            Some(b) => println!("archive    : {} ({:.1} MiB)", archive.display(), b as f64 / MIB),
+            None => println!("archive    : none yet at {}", archive.display()),
+        }
         println!("pack threads: {}", default_threads());
     }
     ExitCode::SUCCESS
@@ -176,11 +187,12 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     if rep.removed_files > 0 && !f.quiet() {
         eprintln!("cargo-compact: swept {} files ({:.1} MiB)", rep.removed_files, rep.removed_bytes as f64 / MIB);
     }
-    if which("zstd") && which("tar") && !archive_path(t).exists() {
-        let threads = a.threads.unwrap_or_else(default_threads);
-        if let Err(e) = pack(t, a.level.unwrap_or_default(), threads, false) {
-            eprintln!("cargo-compact: pack failed: {e}");
-        }
+    // Compression is in-process, so no external tools are needed. Repacking is
+    // allowed on an existing archive: that is the incremental path, and gating
+    // on `!exists()` meant an automatically started daemon compacted once ever.
+    let threads = a.threads.unwrap_or_else(default_threads);
+    if let Err(e) = pack(t, a.level.unwrap_or_default(), threads, false) {
+        eprintln!("cargo-compact: pack failed: {e}");
     }
     ExitCode::SUCCESS
 }
@@ -227,12 +239,6 @@ fn detach(t: &Path, profile: &str, idle: std::time::Duration, f: &Flags) -> Exit
         }
         Err(e) => fail(e),
     }
-}
-
-fn which(bin: &str) -> bool {
-    std::env::var_os("PATH")
-        .map(|p| std::env::split_paths(&p).any(|d| d.join(bin).is_file()))
-        .unwrap_or(false)
 }
 
 fn escape_path(p: &Path) -> String {

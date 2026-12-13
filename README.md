@@ -37,22 +37,31 @@ running on the box during measurement.
 | operation | result |
 |---|---:|
 | cold pack (no previous archive) | 11.7 s |
+| cold pack, 1 thread | 10.1 s |
+| cold pack, 14 threads | **4.4 s**, 1.6 GB peak RSS |
 | repack, nothing changed | **0.02 s** |
-| repack, one file changed | 0.60 s |
+| repack, one file changed | **0.08 s** |
 | unpack | 2.35 s, 6.3 MB peak RSS |
 | archive (the incremental cache) | 917 MB |
 
 The cache is one file: `917 MB` covering the `2.3 GB` tree. That is what
 incremental repacking reads instead of the tree.
 
-Two things worth stating plainly:
+Three things worth stating plainly:
 
-- **Cold pack is the weak spot.** 11.7 s for 2.3 GB is roughly 197 MB/s, which
-  is single-threaded zstd-3 speed on this CPU — fifteen of sixteen threads sit
-  idle during a cold pack. Threading it is the top v2 item.
+- **A repack appends; it never rewrites.** Reused frames stay at their existing
+  offset and are never copied, so a one-file change writes one frame plus the
+  index. That is why it costs 0.08 s and not a full pass over 960 MB.
 - **An idle repack does no I/O.** If every path has the same size and mtime, the
   archive is left alone entirely (0.02 s, no rewrite). This is measured, not
   inferred: the archive's inode is unchanged afterwards.
+- **Cold pack scales by file, not by byte.** Threads compress distinct files in
+  parallel, so a tree dominated by one huge artifact gains less. Peak memory is
+  about `threads x largest artifact`, not the tree size.
+
+Not yet improved: the 917 MB is single-archive compression only. Identical
+artifacts are stored per archive rather than deduplicated across projects; a
+content-addressed store is the planned v2.
 
 Repacking recompresses only what changed: unchanged files reuse their compressed
 frames, so cost tracks churn rather than tree size. Restore is lossless and

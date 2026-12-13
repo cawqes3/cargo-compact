@@ -31,7 +31,7 @@ fn remove_if_present(path: &Path) {
 
 /// Pack `target/`, reusing unchanged frames from the previous archive.
 /// With `swap`, the tree is removed once the archive is written and non-empty.
-pub fn pack(target_dir: &Path, level: Level, _threads: u32, swap: bool) -> io::Result<PackStats> {
+pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Result<PackStats> {
     let target_dir = &crate::paths::absolute(target_dir)?;
     if !target_dir.is_dir() {
         return Err(io::Error::new(io::ErrorKind::NotFound, "target dir missing"));
@@ -42,13 +42,22 @@ pub fn pack(target_dir: &Path, level: Level, _threads: u32, swap: bool) -> io::R
     }
     let previous = out.is_file().then(|| out.clone());
 
-    let stats = match archive::pack_dir(target_dir, &out, level, previous.as_deref()) {
+    let stats = match archive::pack_dir(target_dir, &out, level, threads, previous.as_deref()) {
         Ok(s) => s,
         Err(e) => return Err(io::Error::other(format!("{e}; target/ kept"))),
     };
     if stats.archive_bytes == 0 || stats.files == 0 {
         remove_if_present(&out);
         return Err(io::Error::other("empty archive; refusing to delete target"));
+    }
+    // The format stores regular files and directories. A symlink or special
+    // file is not representable, so the archive is provably incomplete and the
+    // source must survive; deleting it here is how a tree silently loses files.
+    if stats.unsupported > 0 && swap {
+        return Err(io::Error::other(format!(
+            "{} entries cannot be archived (symlinks or special files); target/ kept, archive written",
+            stats.unsupported
+        )));
     }
     if swap {
         // Rename before deleting: atomic, and on Windows a still-open file only
