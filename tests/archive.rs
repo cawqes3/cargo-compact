@@ -459,7 +459,9 @@ fn large_files_stream_and_roundtrip_without_a_spool_leak() {
     // SAFETY-free: the env var is read at pack time inside this process.
     unsafe { std::env::set_var("CARGO_COMPACT_LARGE_BYTES", "1024") };
 
-    let body: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    let body: Vec<u8> = (0..8192u32)
+        .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+        .collect();
     write(&d, "big.bin", &body);
     let arch = d.join("a.ccar");
     let stats = pack_dir(&d.join("tree"), &arch, Level::default(), 1, None).unwrap();
