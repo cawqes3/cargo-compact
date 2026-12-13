@@ -55,6 +55,26 @@ Three things worth stating plainly:
 - **An idle repack does no I/O.** If every path has the same size and mtime, the
   archive is left alone entirely (0.02 s, no rewrite). This is measured, not
   inferred: the archive's inode is unchanged afterwards.
+
+## Memory stays flat
+
+Compression is capped regardless of how large the tree is, because the cost of
+getting that wrong lands on a machine already running several builds:
+
+| case | peak RSS |
+|---|---:|
+| 239 MB single artifact | **5.8 MB** |
+| 86 MB tree, 30 artifacts | 60 MB |
+| 10 packs concurrently, 16 MB each | ~38 MB each |
+
+The large-artifact case is the one that matters: a file above the buffer
+threshold streams through a spool file instead of being read into a `Vec`, so a
+single artifact never costs its own size in memory. Before that change the same
+144 MB file peaked at 299 MB.
+
+Ten simultaneous packs therefore cost roughly 380 MB in total, not a gigabyte
+each — which is the difference between running alongside other builds and
+starving them.
 - **Cold pack scales by file, not by byte.** Threads compress distinct files in
   parallel, so a tree dominated by one huge artifact gains less. Peak memory is
   about `threads x largest artifact`, not the tree size.
