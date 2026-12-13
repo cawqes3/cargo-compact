@@ -425,8 +425,33 @@ fn fail(e: std::io::Error) -> ExitCode {
 /// shim on PATH cannot recurse into itself.
 const REAL_CARGO: &str = "CARGO_COMPACT_REAL_CARGO";
 
+/// How many times this process has been re-entered as the shim.
+///
+/// Identity checks cannot be trusted across versions: an installed shim built
+/// before `--version` existed reports "unknown flag" and is then mistaken for
+/// cargo, which is how `run` used to exec itself until a timeout killed it.
+/// The depth counter is inherited through the environment and requires no
+/// cooperation from the other binary, so a stale shim still gets caught.
+const SHIM_DEPTH: &str = "CARGO_COMPACT_SHIM_DEPTH";
+
+/// Deeper than any legitimate stack: cargo never wraps itself more than once.
+const MAX_SHIM_DEPTH: u32 = 3;
+
 pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
     let rest: Vec<String> = rest.collect();
+    let depth: u32 = std::env::var(SHIM_DEPTH)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if depth >= MAX_SHIM_DEPTH {
+        // Something on PATH claims to be cargo and keeps handing the call back.
+        // Failing loudly beats recursing: the user gets a name, not a hang.
+        eprintln!(
+            "cargo-compact: shim recursion ({} levels); is a cargo-compact copy installed as `cargo`?",
+            depth
+        );
+        return ExitCode::from(CANT_EXEC);
+    }
     let cargo = match real_cargo() {
         Ok(c) => c,
         Err(e) => return fail(e),
@@ -473,7 +498,14 @@ pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
 /// the wrapper that started us recorded the real one in the environment.
 fn real_cargo() -> std::io::Result<std::path::PathBuf> {
     if let Some(real) = std::env::var_os(REAL_CARGO) {
-        return Ok(std::path::PathBuf::from(real));
+        let real = std::path::PathBuf::from(real);
+        // The recorded real cargo is only trustworthy if it is not another copy
+        // of this program. `exec` records whatever it launched, so one bad hop
+        // that picked a shim would otherwise be inherited by every child and
+        // recurse until something times out.
+        if !is_compactor(&real) {
+            return Ok(real);
+        }
     }
     // Fall back to the first `cargo` on PATH that is not this executable.
     //
@@ -497,9 +529,10 @@ fn real_cargo() -> std::io::Result<std::path::PathBuf> {
                     // Cannot prove identity by inode: fall back to path equality.
                     _ => me.as_deref() == Some(cand.as_path()),
                 };
-                if !same {
-                    return Ok(cand);
+                if same || is_compactor(&cand) {
+                    continue;
                 }
+                return Ok(cand);
             }
         }
     }
@@ -507,6 +540,40 @@ fn real_cargo() -> std::io::Result<std::path::PathBuf> {
         std::io::ErrorKind::NotFound,
         "no cargo on PATH",
     ))
+}
+
+/// Ask `p` what it is, rather than trusting where it lives.
+///
+/// The name on disk proves nothing: the shim is installed *as* `cargo`, and a
+/// copy of this binary can be called anything at all. Two checks, cheapest
+/// first — the symlink target, then one `--version` spawn — because an
+/// installed shim may predate both `--version` and the probe flag and answer
+/// neither.
+fn is_compactor(p: &Path) -> bool {
+    // Resolve the candidate first. The shim is installed as a symlink named
+    // `cargo`, so the name on PATH says nothing, but the symlink's *target* is
+    // this project's binary — and that works against builds old enough to
+    // predate `--version` or the probe flag, which simply ignore both.
+    if let Ok(real) = std::fs::canonicalize(p)
+        && real
+            .file_stem()
+            .is_some_and(|s| s == "cargo-compact" || s == "cargo_compact")
+    {
+        return true;
+    }
+    let out = Command::new(p)
+        .arg("--version")
+        // Without this the shim's argv[0] is "cargo", so the probe re-enters
+        // the shim and recurses instead of answering.
+        .env("CARGO_COMPACT_PROBE", "1")
+        .output();
+    match out {
+        Ok(o) => {
+            let text = String::from_utf8_lossy(&o.stdout);
+            text.contains("cargo-compact")
+        }
+        Err(_) => false,
+    }
 }
 
 /// A filesystem identity for `p`, following symlinks. `None` when the metadata
@@ -647,6 +714,13 @@ fn exec(cargo: &Path, rest: &[String], reclaim: bool) -> ExitCode {
     let mut cmd = Command::new(cargo);
     cmd.args(rest);
     cmd.env(REAL_CARGO, cargo);
+    // Every hand-off counts, so a child that turns out to be another shim is
+    // caught by `shim` instead of wrapping forever.
+    let depth: u32 = std::env::var(SHIM_DEPTH)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    cmd.env(SHIM_DEPTH, (depth + 1).to_string());
     let status = match cmd.status() {
         Ok(s) => s,
         Err(e) => {

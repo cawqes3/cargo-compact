@@ -43,11 +43,18 @@ fn main() -> ExitCode {
     //   2. invoked as `cargo-compact run ...` — the explicit form.
     // In both cases argv belongs to cargo, so it never reaches the flag parser.
     let raw: Vec<String> = std::env::args().collect();
-    let as_cargo = std::env::args_os().next().is_some_and(|a| {
-        std::path::Path::new(&a)
-            .file_stem()
-            .is_some_and(|s| s == "cargo" || s == "cargo.exe")
-    });
+    // `real_cargo` asks a candidate what it is by running it with `--version`.
+    // A shim sees argv[0] == "cargo" for that call and would route straight
+    // back into itself; this flag makes the probe answer as a plain CLI instead
+    // of recursing, which is the difference between identifying the shim and
+    // hanging on it.
+    let probing = std::env::var_os("CARGO_COMPACT_PROBE").is_some();
+    let as_cargo = !probing
+        && std::env::args_os().next().is_some_and(|a| {
+            std::path::Path::new(&a)
+                .file_stem()
+                .is_some_and(|s| s == "cargo" || s == "cargo.exe")
+        });
     let first = raw.get(1).map(String::as_str);
     let second = raw.get(2).map(String::as_str);
     let skip = match (first, second) {
@@ -64,6 +71,10 @@ fn main() -> ExitCode {
         Ok(Parsed::Run { args, flags }) => (args, flags),
         Ok(Parsed::Help) => {
             print!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Ok(Parsed::Version) => {
+            println!("cargo-compact {}", env!("CARGO_PKG_VERSION"));
             return ExitCode::SUCCESS;
         }
         Err(msg) => {

@@ -67,6 +67,7 @@ impl Flags {
 pub enum Parsed {
     Run { args: Args, flags: Flags },
     Help,
+    Version,
 }
 
 /// Walk argv. Returns `Err(message)` for a usage error.
@@ -84,6 +85,9 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
     while let Some(arg) = argv.next() {
         match arg.as_str() {
             "-h" | "--help" | "help" => return Ok(Parsed::Help),
+            // Identity, not decoration: `real_cargo` asks a candidate what it is
+            // before trusting it as cargo, and this is the answer it looks for.
+            "-V" | "--version" => return Ok(Parsed::Version),
             "--dry-run" => flags.set(Flags::DRY_RUN),
             "--swap" => flags.set(Flags::SWAP),
             "--json" => flags.set(Flags::JSON),
@@ -127,7 +131,7 @@ mod tests {
         full.extend_from_slice(argv);
         match parse(full.into_iter().map(String::from))? {
             Parsed::Run { args, .. } => Ok(args),
-            Parsed::Help => Err("help".into()),
+            Parsed::Help | Parsed::Version => Err("not a run".into()),
         }
     }
 
@@ -155,7 +159,7 @@ mod tests {
                 assert!(flags.dry_run());
                 assert!(flags.swap());
             }
-            Parsed::Help => panic!("expected a run"),
+            Parsed::Help | Parsed::Version => panic!("expected a run"),
         }
     }
 }
