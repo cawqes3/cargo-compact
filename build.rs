@@ -22,7 +22,13 @@ fn main() {
     }
 
     let Some(target_dir) = target_dir() else { return };
-    let exe = find_exe(&target_dir).unwrap_or_else(|| PathBuf::from(exe_name()));
+    // A library dependency never builds this crate's binary, so the usual case
+    // is a copy installed on PATH by `cargo install cargo-compact`. Local target
+    // dirs are checked first for the case where it is built as a workspace bin.
+    let Some(exe) = find_exe(&target_dir).or_else(on_path) else {
+        eprintln!("cargo-compact: not installed; skipping autostart (cargo install cargo-compact)");
+        return;
+    };
 
     // Best effort: a missing binary or read-only target must not fail the build.
     if let Err(e) = Command::new(exe)
@@ -54,6 +60,14 @@ fn find_exe(target_dir: &std::path::Path) -> Option<PathBuf> {
     let profile = std::env::var_os("PROFILE")?;
     let cand = target_dir.join(profile).join(exe_name());
     cand.is_file().then_some(cand)
+}
+
+/// Look for the binary on `PATH`, which is where `cargo install` puts it.
+fn on_path() -> Option<PathBuf> {
+    let name = exe_name();
+    std::env::split_paths(&std::env::var_os("PATH")?)
+        .map(|d| d.join(name))
+        .find(|p| p.is_file())
 }
 
 /// Ask the toolchain what executables are called here, instead of assuming the

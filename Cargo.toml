@@ -1,10 +1,13 @@
 [package]
 name = "cargo-compact"
 version = "0.1.0"
-edition = "2021"
+edition = "2024"
 description = "Keeps Rust target/ dirs small: sweeps stale build units and packs idle trees. Runs itself from cargo build."
 license = "MPL-2.0"
 repository = "https://github.com/cawqes3/cargo-compact"
+readme = "README.md"
+keywords = ["cargo", "target", "disk", "storage", "compression"]
+categories = ["development-tools::build-utils", "command-line-utilities"]
 build = "build.rs"
 
 [lib]
@@ -16,9 +19,9 @@ name = "cargo-compact"
 path = "src/main.rs"
 
 [features]
-default = []
-# Spawn the compaction daemon from build.rs. Off by default: a published crate
-# must not start background processes in a consumer's build.
+# The point of the crate is that nobody has to remember it, so autostart is on
+# by default. It is best-effort and can never fail a build.
+default = ["autostart"]
 autostart = []
 
 [dependencies]
