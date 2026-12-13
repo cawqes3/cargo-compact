@@ -437,13 +437,30 @@ const SHIM_DEPTH: &str = "CARGO_COMPACT_SHIM_DEPTH";
 /// Deeper than any legitimate stack: cargo never wraps itself more than once.
 const MAX_SHIM_DEPTH: u32 = 3;
 
+/// The current nesting depth of shim hand-offs.
+///
+/// A missing or unparsable value means "first hop": a child that cannot state
+/// its depth is no reason to refuse a build, and the alternative — treating
+/// garbage as a violation — would brick every wrapped invocation.
+fn shim_depth() -> u32 {
+    parse_depth(std::env::var(SHIM_DEPTH).ok().as_deref())
+}
+
+/// The parsing half of [`shim_depth`], separated so it can be tested without
+/// touching the process environment.
+fn parse_depth(raw: Option<&str>) -> u32 {
+    raw.and_then(|v| v.parse().ok()).unwrap_or(0)
+}
+
+/// True when the call has been handed back too many times to be legitimate.
+fn recursion_exceeded(depth: u32) -> bool {
+    depth >= MAX_SHIM_DEPTH
+}
+
 pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
     let rest: Vec<String> = rest.collect();
-    let depth: u32 = std::env::var(SHIM_DEPTH)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    if depth >= MAX_SHIM_DEPTH {
+    let depth = shim_depth();
+    if recursion_exceeded(depth) {
         // Something on PATH claims to be cargo and keeps handing the call back.
         // Failing loudly beats recursing: the user gets a name, not a hang.
         eprintln!(
@@ -716,11 +733,7 @@ fn exec(cargo: &Path, rest: &[String], reclaim: bool) -> ExitCode {
     cmd.env(REAL_CARGO, cargo);
     // Every hand-off counts, so a child that turns out to be another shim is
     // caught by `shim` instead of wrapping forever.
-    let depth: u32 = std::env::var(SHIM_DEPTH)
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(0);
-    cmd.env(SHIM_DEPTH, (depth + 1).to_string());
+    cmd.env(SHIM_DEPTH, (shim_depth() + 1).to_string());
     let status = match cmd.status() {
         Ok(s) => s,
         Err(e) => {
@@ -768,5 +781,31 @@ fn spawn_reclaim(t: &Path) {
         // Not fatal: the build already succeeded and the tree is still intact.
         // Reporting it is what keeps a silent no-reclaim from looking normal.
         eprintln!("cargo-compact: could not start reclaim: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The guard is what catches a shim old enough to ignore every probe, so
+    /// its boundary matters: one hop under the cap must still run a build.
+    #[test]
+    fn recursion_is_refused_only_at_the_cap() {
+        assert!(!recursion_exceeded(0));
+        assert!(!recursion_exceeded(MAX_SHIM_DEPTH - 1));
+        assert!(recursion_exceeded(MAX_SHIM_DEPTH));
+        assert!(recursion_exceeded(MAX_SHIM_DEPTH + 1));
+    }
+
+    /// A child that cannot state its depth is a first hop, not a violation.
+    /// Treating garbage as a violation would brick every wrapped build.
+    #[test]
+    fn an_unreadable_depth_counts_as_the_first_hop() {
+        assert_eq!(parse_depth(None), 0);
+        assert_eq!(parse_depth(Some("")), 0);
+        assert_eq!(parse_depth(Some("not a number")), 0);
+        assert_eq!(parse_depth(Some("-1")), 0);
+        assert_eq!(parse_depth(Some("2")), 2);
     }
 }
