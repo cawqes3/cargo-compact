@@ -187,36 +187,48 @@ pub fn verify_archive(archive: &Path, threads: u32) -> io::Result<()> {
     let failure: Mutex<Option<io::Error>> = Mutex::new(None);
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| {
-                let mut file = match File::open(archive) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.get_or_insert(e);
-                        return;
-                    }
-                };
-                let mut buf = vec![0u8; STREAM_CHUNK];
-                loop {
-                    if failure.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
-                        return;
-                    }
-                    let i = next.fetch_add(1, Ordering::Relaxed);
-                    if i >= n {
-                        return;
-                    }
-                    if let Err(e) = verify_one(&mut file, &files[i], &mut buf) {
-                        let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
-                        slot.get_or_insert(e);
-                        return;
-                    }
-                }
-            });
+            s.spawn(|| verify_worker(archive, &files, &next, &failure));
         }
     });
     match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
         Some(e) => Err(e),
         None => Ok(()),
+    }
+}
+
+/// Decode frames from `files` until the list is exhausted or one fails.
+///
+/// Each worker keeps its own handle and one chunk buffer, so the work spreads
+/// across threads without memory growing with the thread count.
+fn verify_worker(
+    archive: &Path,
+    files: &[Entry],
+    next: &AtomicUsize,
+    failure: &Mutex<Option<io::Error>>,
+) {
+    let record = |e: io::Error| {
+        failure
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get_or_insert(e);
+    };
+    let mut file = match File::open(archive) {
+        Ok(f) => f,
+        Err(e) => return record(e),
+    };
+    let mut buf = vec![0u8; STREAM_CHUNK];
+    loop {
+        // One failure is enough to reject the archive; the rest stop early.
+        if failure.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+            return;
+        }
+        let i = next.fetch_add(1, Ordering::Relaxed);
+        if i >= files.len() {
+            return;
+        }
+        if let Err(e) = verify_one(&mut file, &files[i], &mut buf) {
+            return record(e);
+        }
     }
 }
 
