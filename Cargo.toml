@@ -1,0 +1,30 @@
+[package]
+name = "cargo-compact"
+version = "0.1.0"
+edition = "2021"
+description = "Keeps Rust target/ dirs small: sweeps stale build units and packs idle trees. Runs itself from cargo build."
+license = "MPL-2.0"
+repository = "https://github.com/cawqes3/cargo-compact"
+build = "build.rs"
+
+[lib]
+name = "cargo_compact"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cargo-compact"
+path = "src/main.rs"
+
+[features]
+default = []
+# Spawn the compaction daemon from build.rs. Off by default: a published crate
+# must not start background processes in a consumer's build.
+autostart = []
+
+[dependencies]
+zstd = { version = "0.14.5", default-features = false }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
