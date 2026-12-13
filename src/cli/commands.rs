@@ -438,8 +438,10 @@ pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
         "" | "b" | "build" | "c" | "check" | "r" | "run" | "t" | "test" | "bench" | "d" | "doc"
     ) {
         // Not a build-shaped command: `cargo install`, `cargo publish`, etc.
-        // Restoring for these would be surprising and pointless.
-        return exec(&cargo, &rest);
+        // Neither restore nor reclaim applies. Reclaim especially: `cargo
+        // publish` must not leave the user without a target/ just because a
+        // daemon fired behind it.
+        return exec(&cargo, &rest, false);
     }
     // A `+toolchain` override selects a different rustc, and artifacts from
     // another rustc cannot be linked (E0514). The name comes from argv, so it
@@ -457,7 +459,7 @@ pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
     if let Some(t) = target_dir_for(&rest) {
         restore_if_needed(&t, requested);
     }
-    exec(&cargo, &rest)
+    exec(&cargo, &rest, true)
 }
 
 /// Resolve the real cargo. When this binary *is* the shim (invoked as `cargo`),
@@ -531,6 +533,13 @@ fn same_file_id(p: &Path) -> Option<(u64, u64)> {
 fn target_dir_for(rest: &[String]) -> Option<std::path::PathBuf> {
     let mut it = rest.iter();
     while let Some(a) = it.next() {
+        // Everything after `--` belongs to the program being run, not to cargo.
+        // `cargo run -- --target-dir reports` passes a literal argument to the
+        // user's binary; restoring into `reports/` because of it would touch a
+        // directory cargo never uses.
+        if a == "--" {
+            break;
+        }
         if a == "--target-dir" {
             return it.next().map(std::path::PathBuf::from);
         }
@@ -601,7 +610,7 @@ fn restore_if_needed(t: &Path, requested: Option<&str>) {
 /// Cargo's exit status is propagated unchanged. The pack is detached so the
 /// reclaim never delays the shell prompt, and it is skipped when cargo failed
 /// so a broken build is not immortalised into the archive.
-fn exec(cargo: &Path, rest: &[String]) -> ExitCode {
+fn exec(cargo: &Path, rest: &[String], reclaim: bool) -> ExitCode {
     let mut cmd = Command::new(cargo);
     cmd.args(rest);
     cmd.env(REAL_CARGO, cargo);
@@ -612,7 +621,11 @@ fn exec(cargo: &Path, rest: &[String]) -> ExitCode {
             return ExitCode::from(127);
         }
     };
-    if status.success()
+    // Only a successful build-shaped command may reclaim. A failed build is not
+    // worth archiving, and a non-build command (`cargo publish`, `cargo install`)
+    // must never leave the user without a target/.
+    if reclaim
+        && status.success()
         && let Some(t) = target_dir_for(rest)
         && t.is_dir()
     {

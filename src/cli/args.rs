@@ -119,3 +119,45 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
     args.cmd = positional.first().cloned().unwrap_or_default();
     Ok(Parsed::Run { args, flags })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn flags_for(argv: &[&str]) -> Result<Args, String> {
+        let mut full = vec!["cargo-compact"];
+        full.extend_from_slice(argv);
+        match parse(full.into_iter().map(String::from))? {
+            Parsed::Run { args, .. } => Ok(args),
+            Parsed::Help => Err("help".into()),
+        }
+    }
+
+    /// A mistyped pid must be a usage error. Silently falling back to "no wait"
+    /// turns a guarded delete into an unguarded one while cargo still runs.
+    #[test]
+    fn wait_pid_rejects_garbage_and_zero() {
+        assert!(flags_for(&["daemon", "--wait-pid", "typo"]).is_err());
+        assert!(flags_for(&["daemon", "--wait-pid", "0"]).is_err());
+        assert!(flags_for(&["daemon", "--wait-pid", "-5"]).is_err());
+        assert!(flags_for(&["daemon", "--wait-pid"]).is_err());
+    }
+
+    #[test]
+    fn wait_pid_accepts_a_real_pid() {
+        let a = flags_for(&["daemon", "--wait-pid", "4242"]).unwrap();
+        assert_eq!(a.wait_pid, Some(4242));
+    }
+
+    #[test]
+    fn dry_run_and_swap_are_independent_flags() {
+        let mut full = vec!["cargo-compact", "daemon", "--dry-run", "--swap"];
+        match parse(full.drain(..).map(String::from)).unwrap() {
+            Parsed::Run { flags, .. } => {
+                assert!(flags.dry_run());
+                assert!(flags.swap());
+            }
+            Parsed::Help => panic!("expected a run"),
+        }
+    }
+}
