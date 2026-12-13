@@ -226,9 +226,9 @@ fn verify_one(file: &mut File, entry: &Entry, buf: &mut [u8]) -> io::Result<()> 
     let mut hash = format::Hash64::new();
     let mut total = 0u64;
     loop {
-        let n = decoder.read(buf).map_err(|e| {
-            io::Error::other(format!("{} cannot be decoded: {e}", entry.path))
-        })?;
+        let n = decoder
+            .read(buf)
+            .map_err(|e| io::Error::other(format!("{} cannot be decoded: {e}", entry.path)))?;
         if n == 0 {
             break;
         }
@@ -1249,7 +1249,8 @@ mod tests {
         let file = File::open(&archive).unwrap();
         {
             let mut sink = Sink::open(&archive, Some(appending), Some(&file)).unwrap();
-            sink.fresh(b"a frame that does not belong to any index").unwrap();
+            sink.fresh(b"a frame that does not belong to any index")
+                .unwrap();
             // Dropped without `finish`: the old footer is gone at this point.
         }
 
