@@ -8,6 +8,13 @@ use std::process::Command;
 use std::process::ExitCode;
 
 const MIB: f64 = 1024.0 * 1024.0;
+
+/// Shell convention for "the command could not be executed". Reported when the
+/// real `cargo` cannot be spawned, so a wrapper never looks like a build error.
+const CANT_EXEC: u8 = 127;
+
+/// Exit statuses are bytes; anything a process reports above this is clipped.
+const EXIT_CLAMP: i32 = 255;
 /// Default seconds a tree must be untouched before the daemon acts.
 const DEFAULT_IDLE_SECS: u64 = 900;
 
@@ -644,7 +651,7 @@ fn exec(cargo: &Path, rest: &[String], reclaim: bool) -> ExitCode {
         Ok(s) => s,
         Err(e) => {
             eprintln!("cargo-compact: cannot run {}: {e}", cargo.display());
-            return ExitCode::from(127);
+            return ExitCode::from(CANT_EXEC);
         }
     };
     // Only a successful build-shaped command may reclaim. A failed build is not
@@ -657,7 +664,7 @@ fn exec(cargo: &Path, rest: &[String], reclaim: bool) -> ExitCode {
     {
         spawn_reclaim(&t);
     }
-    ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
+    ExitCode::from(status.code().unwrap_or(1).clamp(0, EXIT_CLAMP) as u8)
 }
 
 /// Start `cargo-compact daemon --detach --idle 0 --swap` for `t`, detached and

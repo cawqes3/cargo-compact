@@ -127,7 +127,9 @@ fn entry_meta(meta: &fs::Metadata) -> (u32, i64, u32) {
         }
         #[cfg(not(unix))]
         {
-            0o644
+            // Windows has no permission bits to record; this is the conventional
+            // default for a regular file, kept so the archive format is uniform.
+            DEFAULT_FILE_MODE
         }
     };
     let (sec, nsec) = meta
@@ -922,6 +924,10 @@ fn large_threshold() -> u64 {
 
 /// Size of the chunks used when streaming a large file through zstd.
 const STREAM_CHUNK: usize = 128 * 1024;
+
+/// Mode recorded for a regular file on platforms without permission bits.
+#[cfg(not(unix))]
+const DEFAULT_FILE_MODE: u32 = 0o644;
 
 /// Hash and compress a file that is too large to hold in memory.
 ///

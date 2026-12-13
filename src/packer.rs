@@ -215,61 +215,73 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         )));
     }
     if swap {
-        // Never delete a tree until the archive has been proven readable. A
-        // pack can return success while still producing something `unpack`
-        // rejects (an inherited frame span pointing past EOF, a truncated
-        // write). Checking here is the last chance before the data is gone.
-        let entries = archive::read_index(&out)
-            .map_err(|e| io::Error::other(format!("archive is unreadable ({e}); target/ kept")))?;
-        let files = entries.iter().filter(|e| !e.is_dir()).count() as u64;
-        let len = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
-        for e in entries.iter().filter(|e| !e.is_dir()) {
-            if e.comp_off.saturating_add(e.comp_len) > len {
-                return Err(io::Error::other(format!(
-                    "archive index for {} points past the end of the file; target/ kept",
-                    e.path
-                )));
-            }
-        }
-        if files == 0 {
-            return Err(io::Error::other("archive has no files; target/ kept"));
-        }
-        // In-bounds spans only prove the index is self-consistent. A frame
-        // damaged without changing its length still passes that check, and this
-        // is the last moment the source bytes exist to compare against.
-        archive::verify_archive(&out, threads).map_err(|e| {
-            io::Error::other(format!(
-                "archive does not decode ({e}); target/ kept, archive written"
-            ))
-        })?;
-        // The pack lock is advisory and cargo never takes it, so a build can
-        // still be writing into the tree. Anything that appeared or changed
-        // after the walk is not in the archive and must not be deleted.
-        let drifted = archive::drift_after_pack(target_dir, &out).map_err(|e| {
-            io::Error::other(format!(
-                "cannot verify archive coverage ({e}); target/ kept"
-            ))
-        })?;
-        if !drifted.is_empty() {
-            let sample: Vec<&str> = drifted.iter().take(5).map(|s| s.as_str()).collect();
-            return Err(io::Error::other(format!(
-                "{} file(s) changed during the pack ({}); archive written but target/ kept",
-                drifted.len(),
-                sample.join(", ")
-            )));
-        }
-        // Rename before deleting: atomic, and on Windows a still-open file only
-        // delays cleanup rather than failing the swap.
-        let doomed = target_dir.with_extension("cargo-compact-removing");
-        fs::rename(target_dir, &doomed)?;
-        if let Err(e) = fs::remove_dir_all(&doomed) {
-            eprintln!(
-                "cargo-compact: archived, but left {} for later cleanup: {e}",
-                doomed.display()
-            );
-        }
+        prove_recoverable(target_dir, &out, threads)?;
+        delete_tree(target_dir)?;
     }
     Ok(stats)
+}
+
+/// Prove the archive can stand in for the tree, and refuse otherwise.
+///
+/// Three separate questions, all answered before the only copy is renamed:
+/// is the index well-formed, do the frames actually decode, and is the live
+/// tree still exactly what was packed. Any "no" keeps `target/`.
+fn prove_recoverable(target_dir: &Path, out: &Path, threads: u32) -> io::Result<()> {
+    let entries = archive::read_index(out)
+        .map_err(|e| io::Error::other(format!("archive is unreadable ({e}); target/ kept")))?;
+    let len = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+    let mut files = 0u64;
+    for e in entries.iter().filter(|e| !e.is_dir()) {
+        if e.comp_off.saturating_add(e.comp_len) > len {
+            return Err(io::Error::other(format!(
+                "archive index for {} points past the end of the file; target/ kept",
+                e.path
+            )));
+        }
+        files += 1;
+    }
+    if files == 0 {
+        return Err(io::Error::other("archive has no files; target/ kept"));
+    }
+    // In-bounds spans only prove the index is self-consistent. A frame damaged
+    // without changing its length still passes that check, and this is the last
+    // moment the source bytes exist to compare against.
+    archive::verify_archive(out, threads).map_err(|e| {
+        io::Error::other(format!(
+            "archive does not decode ({e}); target/ kept, archive written"
+        ))
+    })?;
+    // The pack lock is advisory and cargo never takes it, so a build can still
+    // be writing into the tree. Anything that appeared or changed after the walk
+    // is not in the archive and must not be deleted.
+    let drifted = archive::drift_after_pack(target_dir, out).map_err(|e| {
+        io::Error::other(format!(
+            "cannot verify archive coverage ({e}); target/ kept"
+        ))
+    })?;
+    if drifted.is_empty() {
+        return Ok(());
+    }
+    let sample: Vec<&str> = drifted.iter().take(5).map(|s| s.as_str()).collect();
+    Err(io::Error::other(format!(
+        "{} file(s) changed during the pack ({}); archive written but target/ kept",
+        drifted.len(),
+        sample.join(", ")
+    )))
+}
+
+/// Rename before deleting: atomic, and on Windows a still-open file only delays
+/// cleanup rather than failing the swap.
+fn delete_tree(target_dir: &Path) -> io::Result<()> {
+    let doomed = target_dir.with_extension("cargo-compact-removing");
+    fs::rename(target_dir, &doomed)?;
+    if let Err(e) = fs::remove_dir_all(&doomed) {
+        eprintln!(
+            "cargo-compact: archived, but left {} for later cleanup: {e}",
+            doomed.display()
+        );
+    }
+    Ok(())
 }
 
 /// Restore `target/` from the archive. Returns the number of files written.
