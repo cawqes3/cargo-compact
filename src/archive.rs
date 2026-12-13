@@ -2,6 +2,7 @@
 
 use crate::format::{self, Entry};
 use crate::level::Level;
+use crate::paths::MAX_PACK_THREADS;
 use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
@@ -45,12 +46,27 @@ enum Kind {
 /// files. Directories are included, because Cargo needs `build/*/out` to exist
 /// even when it is empty and restoring the files alone would not recreate it.
 fn walk(root: &Path) -> Vec<Item> {
+    walk_checked(root).0
+}
+
+/// Same as [`walk`], but also reports whether the scan was exhaustive.
+///
+/// A directory that cannot be read, or an entry whose metadata cannot be
+/// fetched, is skipped silently. That is fine for packing — the files simply
+/// are not archived — but it is not fine for proving coverage: a tree with an
+/// unreadable subdirectory would look "fully archived" and could then be
+/// deleted with files still inside it.
+fn walk_checked(root: &Path) -> (Vec<Item>, bool) {
     let mut out = Vec::new();
+    let mut covered = true;
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         let entries = match fs::read_dir(&dir) {
             Ok(e) => e,
-            Err(_) => continue,
+            Err(_) => {
+                covered = false;
+                continue;
+            }
         };
         for entry in entries.flatten() {
             let path = entry.path();
@@ -60,7 +76,10 @@ fn walk(root: &Path) -> Vec<Item> {
             let is_link = entry.file_type().map(|t| t.is_symlink()).unwrap_or(false);
             let meta = match entry.metadata() {
                 Ok(m) => m,
-                Err(_) => continue,
+                Err(_) => {
+                    covered = false;
+                    continue;
+                }
             };
             let kind = if is_link {
                 // Links are not stored, so they are counted and never copied.
@@ -88,7 +107,7 @@ fn walk(root: &Path) -> Vec<Item> {
         }
     }
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
-    out
+    (out, covered)
 }
 
 /// This tool's own bookkeeping inside `target/`. It changes on every run, so
@@ -142,6 +161,87 @@ pub fn read_index(archive: &Path) -> io::Result<Vec<Entry>> {
     let mut buf = vec![0u8; index_len];
     f.read_exact(&mut buf)?;
     format::decode_index(&buf)
+}
+
+/// Decode every file frame in `archive` and check it against the index.
+///
+/// A readable index with in-bounds spans only proves the archive is
+/// self-consistent, not that the bytes decode: a frame damaged without changing
+/// its length passes every cheaper check. `pack --swap` deletes the only other
+/// copy of these files, so the caller decodes them first. Frames are
+/// independent, so the work is split across `threads`; each worker opens its own
+/// handle and holds one chunk at a time, so peak memory stays flat.
+pub fn verify_archive(archive: &Path, threads: u32) -> io::Result<()> {
+    let files: Vec<Entry> = read_index(archive)?
+        .into_iter()
+        .filter(|e| !e.is_dir())
+        .collect();
+    if files.is_empty() {
+        return Ok(());
+    }
+    let n = files.len();
+    let workers = (threads.clamp(1, MAX_PACK_THREADS) as usize).min(n);
+    let next = AtomicUsize::new(0);
+    let failure: Mutex<Option<io::Error>> = Mutex::new(None);
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                let mut file = match File::open(archive) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
+                        slot.get_or_insert(e);
+                        return;
+                    }
+                };
+                let mut buf = vec![0u8; STREAM_CHUNK];
+                loop {
+                    if failure.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
+                        return;
+                    }
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= n {
+                        return;
+                    }
+                    if let Err(e) = verify_one(&mut file, &files[i], &mut buf) {
+                        let mut slot = failure.lock().unwrap_or_else(|p| p.into_inner());
+                        slot.get_or_insert(e);
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// Decode a single frame and check its length and content hash.
+fn verify_one(file: &mut File, entry: &Entry, buf: &mut [u8]) -> io::Result<()> {
+    file.seek(SeekFrom::Start(entry.comp_off))?;
+    let mut decoder = zstd::stream::read::Decoder::new(file.take(entry.comp_len))
+        .map_err(|e| io::Error::other(format!("{} cannot be decoded: {e}", entry.path)))?;
+    let mut hash = format::Hash64::new();
+    let mut total = 0u64;
+    loop {
+        let n = decoder.read(buf).map_err(|e| {
+            io::Error::other(format!("{} cannot be decoded: {e}", entry.path))
+        })?;
+        if n == 0 {
+            break;
+        }
+        hash.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total != entry.raw_len || hash.finish() != entry.hash {
+        return Err(io::Error::other(format!(
+            "frame for {} does not match its index entry",
+            entry.path
+        )));
+    }
+    Ok(())
 }
 
 /// Compress `root` into `archive`. When `previous` is a readable archive,
@@ -267,10 +367,18 @@ pub fn pack_dir(
                         Outcome::Reuse(old) => {
                             stats.reused += 1;
                             stats.recompressed = stats.recompressed.saturating_sub(1);
+                            // Identity comes from the frame being kept, not from
+                            // the plan: the plan only saw the metadata and left
+                            // `hash` unset, and its `raw_len` is the length before
+                            // the worker read the file. Taking it from `old` keeps
+                            // the index describing the bytes that are actually
+                            // stored.
                             let source = Entry {
-                                comp_off: old.comp_off,
-                                comp_len: old.comp_len,
-                                ..entry
+                                path: entry.path,
+                                mode: entry.mode,
+                                mtime_sec: entry.mtime_sec,
+                                mtime_nsec: entry.mtime_nsec,
+                                ..old
                             };
                             let at = sink.reuse(&source)?;
                             entries.push(Entry {
@@ -326,7 +434,17 @@ pub fn pack_dir(
     sink.finish(archive, appending)?;
     if appending.is_none() {
         // A rename is only durable once the directory entry itself is synced.
-        if let Some(dir) = archive.parent().and_then(|p| File::open(p).ok()) {
+        // A parent that cannot be opened is a real failure: the caller is about
+        // to delete the only other copy, so it must know the archive is not
+        // provably on disk. (A directory with mode 0300 lets the rename succeed
+        // but denies the open.)
+        if let Some(parent) = archive.parent() {
+            let dir = File::open(parent).map_err(|e| {
+                io::Error::other(format!(
+                    "cannot open {} to sync it ({e}); archive may not be durable",
+                    parent.display()
+                ))
+            })?;
             dir.sync_all()?;
         }
     }
@@ -347,10 +465,30 @@ struct Sink<'a> {
     /// Staging file, present only when building from scratch. Dropped on error
     /// so a failed pack cannot strand a full-size archive next to the target.
     tmp: Option<PathBuf>,
+    /// In append mode: the previous index and footer, plus where they start.
+    /// Fresh frames are written over that region, so a pack that dies midway
+    /// would leave the old archive pointing at bytes that no longer exist.
+    /// Keeping the tail in memory and putting it back on the way out keeps the
+    /// previous archive readable after any failure that is not a crash.
+    tail: Option<(u64, Vec<u8>)>,
 }
 
 impl Drop for Sink<'_> {
     fn drop(&mut self) {
+        // An append that did not reach `finish` has already written fresh frames
+        // over the region the old footer points at. Put the old index and footer
+        // back so the previous archive is readable again; the bytes are stale
+        // but self-consistent, which is the whole guarantee.
+        if let Some((at, tail)) = self.tail.take()
+            && self
+                .file
+                .seek(SeekFrom::Start(at))
+                .and_then(|_| self.file.write_all(&tail))
+                .is_ok()
+        {
+            let _ = self.file.set_len(at + tail.len() as u64);
+            let _ = self.file.sync_all();
+        }
         // Only the staged build has a temp file, and only a successful
         // `finish` clears it. Anything else — a read error, a full disk, a
         // panic — leaves it for us to remove. A tool that exists to reclaim
@@ -368,14 +506,24 @@ impl Drop for Sink<'_> {
 impl<'a> Sink<'a> {
     fn open(archive: &Path, appending: Option<u64>, src: Option<&'a File>) -> io::Result<Self> {
         match appending {
-            Some(at) => Ok(Sink {
-                file: File::options().read(true).write(true).open(archive)?,
-                src,
-                cursor: at,
-                high_water: at,
-                appending: true,
-                tmp: None,
-            }),
+            Some(at) => {
+                let mut file = File::options().read(true).write(true).open(archive)?;
+                // Everything from the old index to EOF, held so a failed append
+                // can be undone. It is the index and the footer only — the
+                // frames themselves are never overwritten in append mode.
+                let mut tail = Vec::new();
+                file.seek(SeekFrom::Start(at))?;
+                file.read_to_end(&mut tail)?;
+                Ok(Sink {
+                    file,
+                    src,
+                    cursor: at,
+                    high_water: at,
+                    appending: true,
+                    tmp: None,
+                    tail: Some((at, tail)),
+                })
+            }
             None => {
                 let tmp = archive.with_extension("tmp");
                 if let Some(dir) = tmp.parent() {
@@ -390,6 +538,7 @@ impl<'a> Sink<'a> {
                     high_water: format::HEADER_LEN as u64,
                     appending: false,
                     tmp: Some(tmp),
+                    tail: None,
                 })
             }
         }
@@ -463,6 +612,9 @@ impl<'a> Sink<'a> {
     }
 
     fn finish(mut self, archive: &Path, appending: Option<u64>) -> io::Result<()> {
+        // The new index is durable from here on; the old tail must not be put
+        // back by the Drop guard.
+        self.tail = None;
         if appending.is_none() {
             // Take the path out of `tmp` first: once the rename succeeds the
             // staged file is the archive, and the Drop guard must not unlink
@@ -524,15 +676,40 @@ pub fn drift_after_pack(root: &Path, archive: &Path) -> io::Result<Vec<String>> 
     let mut known: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
     known.sort_unstable();
     let mut out = Vec::new();
-    for item in walk(root) {
+    let (found, covered) = walk_checked(root);
+    // An incomplete scan cannot prove that everything under `root` is in the
+    // archive. Report the root itself so the caller keeps the tree rather than
+    // deleting files it never saw.
+    if !covered {
+        out.push(".".to_string());
+    }
+    for item in found {
         let Ok(idx) = known.binary_search(&item.rel.as_str()) else {
             out.push(item.rel);
             continue;
         };
+        let prev = &entries[idx];
+        // Same path is not the same thing. A regular file replaced by a symlink
+        // still has that path in the index, but unpack cannot recreate the link,
+        // and the first walk saw a file so it never counted as unsupported.
+        match item.kind {
+            Kind::Unsupported => {
+                out.push(item.rel);
+                continue;
+            }
+            Kind::Dir if !prev.is_dir() => {
+                out.push(item.rel);
+                continue;
+            }
+            Kind::File if prev.is_dir() => {
+                out.push(item.rel);
+                continue;
+            }
+            _ => {}
+        }
         if item.kind != Kind::File {
             continue;
         }
-        let prev = &entries[idx];
         let Ok(meta) = fs::metadata(&item.path) else {
             out.push(item.rel);
             continue;
@@ -1042,4 +1219,45 @@ fn pack_one(
         comp_len: 0,
     };
     Ok(Frame::Fresh { entry })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn scratch(tag: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("cc-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("tree/sub")).unwrap();
+        d
+    }
+
+    /// An append writes fresh frames over the region the old footer points at.
+    /// If the pack is abandoned (error, full disk, cancelled build) the archive
+    /// must still describe the previous tree rather than a half-written one.
+    #[test]
+    fn an_abandoned_append_leaves_the_previous_archive_readable() {
+        let d = scratch("abandoned-append");
+        let tree = d.join("tree");
+        fs::write(tree.join("a.bin"), vec![7u8; 4096]).unwrap();
+        fs::write(tree.join("sub/b.bin"), vec![9u8; 4096]).unwrap();
+        let archive = d.join("a.ccar");
+        pack_dir(&tree, &archive, Level::new(1), 1, None).unwrap();
+        let before = read_index(&archive).unwrap();
+
+        let appending = append_start(&archive, Some(&archive)).expect("append should be possible");
+        let file = File::open(&archive).unwrap();
+        {
+            let mut sink = Sink::open(&archive, Some(appending), Some(&file)).unwrap();
+            sink.fresh(b"a frame that does not belong to any index").unwrap();
+            // Dropped without `finish`: the old footer is gone at this point.
+        }
+
+        let after = read_index(&archive).expect("previous index must survive an abandoned append");
+        assert_eq!(
+            before.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+            after.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
+        );
+        let _ = fs::remove_dir_all(&d);
+    }
 }

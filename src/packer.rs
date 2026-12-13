@@ -146,22 +146,38 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         fs::create_dir_all(dir)?;
     }
     let previous = out.is_file().then(|| out.clone());
-
-    let stats = match archive::pack_dir(target_dir, &out, level, threads, previous.as_deref()) {
-        Ok(s) => s,
-        Err(e) => return Err(io::Error::other(format!("{e}; target/ kept"))),
-    };
     // A tree with no regular files is not a reason to throw away the only copy
-    // of what used to be there. The archive just written describes an empty
-    // tree, which restores nothing, so keep the previous one instead.
+    // of what used to be there. `pack_dir` writes as it goes, so a directory-only
+    // tree would already have clobbered the previous archive by the time the
+    // emptiness is known. Write beside it and publish only once the result is
+    // known to be worth replacing: a crash or an empty pack leaves the old file
+    // untouched, and the rename itself is atomic.
+    let staged = out.with_extension("ccar.tmp");
+    remove_if_present(&staged);
+    let stats = match archive::pack_dir(target_dir, &staged, level, threads, previous.as_deref()) {
+        Ok(s) => s,
+        Err(e) => {
+            remove_if_present(&staged);
+            return Err(io::Error::other(format!("{e}; target/ kept")));
+        }
+    };
     if stats.files == 0 {
+        remove_if_present(&staged);
         if previous.is_some() {
             return Err(io::Error::other(
                 "no regular files to archive; kept the previous archive and target/",
             ));
         }
-        remove_if_present(&out);
         return Err(io::Error::other("empty archive; refusing to delete target"));
+    }
+    // The idle fast path returns without writing anything, so there is nothing
+    // to publish: the existing archive already is the answer. Only a real write
+    // produced a staged file, and only then does the rename mean anything.
+    if staged.is_file() {
+        fs::rename(&staged, &out).map_err(|e| {
+            remove_if_present(&staged);
+            io::Error::other(format!("cannot publish archive ({e}); target/ kept"))
+        })?;
     }
     // Record which rustc produced these artifacts so a restore under a
     // different toolchain is skipped instead of breaking the build with E0514.
@@ -199,6 +215,14 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         if files == 0 {
             return Err(io::Error::other("archive has no files; target/ kept"));
         }
+        // In-bounds spans only prove the index is self-consistent. A frame
+        // damaged without changing its length still passes that check, and this
+        // is the last moment the source bytes exist to compare against.
+        archive::verify_archive(&out, threads).map_err(|e| {
+            io::Error::other(format!(
+                "archive does not decode ({e}); target/ kept, archive written"
+            ))
+        })?;
         // The pack lock is advisory and cargo never takes it, so a build can
         // still be writing into the tree. Anything that appeared or changed
         // after the walk is not in the archive and must not be deleted.

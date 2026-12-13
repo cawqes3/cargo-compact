@@ -66,16 +66,25 @@ fn main() {
     let mut cmd = Command::new(&exe);
     cmd.args(["daemon", "--detach", "--idle", "0", "--target-dir"])
         .arg(&target_dir);
-    // Deletion is only safe when something puts the tree back. That is the
-    // shim, installed by shadowing `cargo` on PATH. Without it this crate would
-    // delete a user's target/ and hand them a cold rebuild, which is not a
-    // library's call to make. So: reclaim when the shim is in place, archive
-    // only when it is not.
-    if shim_installed(&exe) {
-        cmd.arg("--swap");
-    }
-    if let Some(pid) = parent_pid() {
-        cmd.arg("--wait-pid").arg(pid.to_string());
+    // Deletion needs two things at once: something that will put the tree back
+    // (the shim shadowing `cargo` on PATH) and proof that this build has exited
+    // (`--wait-pid` against cargo's own pid). Either one missing turns a reclaim
+    // into an anonymous tree that the next ordinary `cargo build` compiles cold,
+    // which is the exact failure this crate exists to avoid. Without both, the
+    // daemon still archives; it just leaves target/ in place.
+    match (shim_installed(&exe), parent_pid()) {
+        (true, Some(pid)) => {
+            cmd.arg("--swap").arg("--wait-pid").arg(pid.to_string());
+        }
+        (true, None) => {
+            eprintln!(
+                "cargo-compact: cannot resolve the parent pid; target/ archived but not reclaimed"
+            );
+        }
+        (false, Some(pid)) => {
+            cmd.arg("--wait-pid").arg(pid.to_string());
+        }
+        (false, None) => {}
     }
     if let Err(e) = cmd
         .stdin(Stdio::null())

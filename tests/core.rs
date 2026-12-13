@@ -138,3 +138,36 @@ fn config_merge_leaves_unmarked_text_alone() {
     let text = "[build]\njobs = 4\n";
     assert_eq!(cargo_compact::cargo_config::strip_marked_block(text), text);
 }
+
+/// A pack that finds no regular files must not destroy the archive that still
+/// holds the last good copy. `pack_dir` writes as it goes, so this used to
+/// replace a full archive with a directory-only index and only then reject it.
+#[test]
+fn empty_pack_keeps_the_previous_archive_intact() {
+    let root = std::env::temp_dir().join(format!("cc-empty-{}", std::process::id()));
+    let target = root.join("target");
+    fs::create_dir_all(target.join("debug/deps")).unwrap();
+    fs::write(target.join("debug/deps/a.rlib"), b"artifact bytes").unwrap();
+
+    let stats = pack(&target, Level::new(1), 1, false).unwrap();
+    assert_eq!(stats.files, 1);
+
+    let archive = archive_path(&target);
+    let before = fs::read(&archive).unwrap();
+
+    // Everything is gone except the directory skeleton the build left behind.
+    fs::remove_file(target.join("debug/deps/a.rlib")).unwrap();
+    let err = pack(&target, Level::new(1), 1, false).unwrap_err();
+    assert!(err.to_string().contains("no regular files"), "{err}");
+
+    assert_eq!(
+        fs::read(&archive).unwrap(),
+        before,
+        "the previous archive was replaced by an empty one"
+    );
+    assert!(
+        !archive.with_extension("ccar.tmp").exists(),
+        "staged archive left behind"
+    );
+    let _ = fs::remove_dir_all(&root);
+}

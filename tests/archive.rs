@@ -338,6 +338,118 @@ fn drift_after_pack_reports_a_file_that_appeared_late() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A directory that appears late must be caught even when it is empty. The
+/// restore path recreates directories from the index, so an unrecorded empty
+/// directory is lost just like a file would be.
+#[test]
+fn drift_after_pack_reports_a_directory_that_appeared_late() {
+    let d = scratch("driftdir");
+    write(&d, "a.bin", b"archived");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    fs::create_dir_all(d.join("tree/build/late/out")).unwrap();
+    let drifted = cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch).unwrap();
+    let mut sorted = drifted.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        vec![
+            "build".to_string(),
+            "build/late".to_string(),
+            "build/late/out".to_string()
+        ],
+        "late directory not detected"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A regular file replaced by a symlink keeps the same path, so a path-only
+/// drift check would pass and delete a link the archive cannot restore.
+#[cfg(unix)]
+#[test]
+fn drift_after_pack_reports_a_symlink_that_replaced_a_file() {
+    let d = scratch("driftsymlink");
+    write(&d, "a.bin", b"archived");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    let tree = d.join("tree");
+    fs::remove_file(tree.join("a.bin")).unwrap();
+    std::os::unix::fs::symlink(tree.join("a.bin"), tree.join("a.bin")).unwrap();
+
+    let drifted = cargo_compact::archive::drift_after_pack(&tree, &arch).unwrap();
+    assert_eq!(drifted, vec!["a.bin".to_string()], "symlink not reported");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A frame corrupted in place keeps its length, so every cheap structural check
+/// passes. Verification must still fail, or `--swap` deletes the good copy and
+/// hands zstd a damaged frame on the next restore.
+#[test]
+fn verify_archive_rejects_a_damaged_frame_of_the_same_length() {
+    let d = scratch("verify");
+    let body: Vec<u8> = (0..8192u32).map(|i| (i % 251) as u8).collect();
+    write(&d, "a.bin", &body);
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    cargo_compact::archive::verify_archive(&arch, 1).expect("clean archive must verify");
+
+    // Flip a byte in the middle of the frame while keeping the file length.
+    let mut bytes = fs::read(&arch).unwrap();
+    let entries = read_index(&arch).unwrap();
+    let e = entries.iter().find(|e| !e.is_dir()).unwrap();
+    let at = (e.comp_off + e.comp_len / 2) as usize;
+    bytes[at] ^= 0xff;
+    fs::write(&arch, &bytes).unwrap();
+
+    // Either the decoder rejects the stream or the decoded bytes no longer
+    // match the recorded length/hash; both must fail the check.
+    let err = cargo_compact::archive::verify_archive(&arch, 1).unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("does not decode")
+            || msg.contains("cannot be decoded")
+            || msg.contains("does not match its index entry"),
+        "{msg}"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A scan that cannot read part of the tree proves nothing about coverage, so
+/// the tree must be reported as drifted and kept.
+#[cfg(unix)]
+#[test]
+fn drift_after_pack_refuses_to_vouch_for_an_unreadable_directory() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let d = scratch("driftdenied");
+    write(&d, "a.bin", b"archived");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    let hidden = d.join("tree/hidden");
+    fs::create_dir(&hidden).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o000)).unwrap();
+    // Root ignores the mode bits, so the scan would still be exhaustive and the
+    // test would prove nothing.
+    let enforced = fs::read_dir(&hidden).is_err();
+
+    let drifted = cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch).unwrap();
+    fs::set_permissions(&hidden, fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = fs::remove_dir_all(&d);
+
+    if !enforced {
+        eprintln!("skipped: running as root, an unreadable directory is still readable");
+        return;
+    }
+    assert!(
+        !drifted.is_empty(),
+        "an unreadable directory must block the delete, not pass as full coverage"
+    );
+}
+
 /// A tool that exists to reclaim disk must not strand its own leftovers. A
 /// failed build-from-scratch used to leave a full-size `target.tmp` behind.
 #[cfg(unix)]
