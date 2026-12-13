@@ -177,20 +177,28 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
     reject_empty(&staged, &stats, previous.is_some())?;
     publish(&staged, &out)?;
     record_toolchain(target_dir);
-    // The format stores regular files and directories. A symlink or special
-    // file is not representable, so the archive is provably incomplete and the
-    // source must survive; deleting it here is how a tree silently loses files.
-    if stats.unsupported > 0 && swap {
-        return Err(io::Error::other(format!(
-            "{} entries cannot be archived (symlinks or special files); target/ kept, archive written",
-            stats.unsupported
-        )));
-    }
     if swap {
+        refuse_incomplete(&stats)?;
         prove_recoverable(target_dir, &out, threads)?;
         delete_tree(target_dir)?;
     }
     Ok(stats)
+}
+
+/// Refuse the swap when the archive is provably incomplete.
+///
+/// The format stores regular files and directories only, so a symlink or special
+/// file cannot be restored. Deleting the tree anyway is how a build silently
+/// loses files the archive never held; the archive itself is still written, so
+/// the next pack starts from what is there.
+fn refuse_incomplete(stats: &PackStats) -> io::Result<()> {
+    if stats.unsupported == 0 {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{} entries cannot be archived (symlinks or special files); target/ kept, archive written",
+        stats.unsupported
+    )))
 }
 
 /// Run the pack into the staging path, mapping failures to the caller's terms.
