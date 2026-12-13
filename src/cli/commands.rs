@@ -679,6 +679,15 @@ fn workspace_root() -> Option<std::path::PathBuf> {
     manifest.parent().map(std::path::Path::to_path_buf)
 }
 
+/// Is the whole loop switched off for this invocation?
+///
+/// `build.rs` has always honoured `CARGO_COMPACT_DISABLE`, and the README tells
+/// users it works; the shim path ignored it, so a build documented as off kept
+/// reclaiming underneath the user. One predicate, used by both halves.
+fn disabled() -> bool {
+    std::env::var_os("CARGO_COMPACT_DISABLE").is_some()
+}
+
 /// Restore `target/` from its archive if the tree is missing or incomplete.
 /// Never fails the build: any problem is reported and cargo runs anyway.
 ///
@@ -687,7 +696,7 @@ fn workspace_root() -> Option<std::path::PathBuf> {
 /// build while the other half keeps deleting the tree would be a trap.
 /// `CARGO_COMPACT_NO_RESTORE` exists to turn restore off on its own.
 fn restore_if_needed(t: &Path, requested: Option<&str>) {
-    if std::env::var_os("CARGO_COMPACT_NO_RESTORE").is_some() {
+    if disabled() || std::env::var_os("CARGO_COMPACT_NO_RESTORE").is_some() {
         return;
     }
     let archive = archive_path(t);
@@ -757,7 +766,7 @@ fn exec(cargo: &Path, rest: &[String], reclaim: bool) -> ExitCode {
 /// Start `cargo-compact daemon --detach --idle 0 --swap` for `t`, detached and
 /// silent. Failure here is never fatal: the build already succeeded.
 fn spawn_reclaim(t: &Path) {
-    if std::env::var_os("CARGO_COMPACT_NO_RECLAIM").is_some() {
+    if disabled() || std::env::var_os("CARGO_COMPACT_NO_RECLAIM").is_some() {
         return;
     }
     let Ok(exe) = std::env::current_exe() else {
