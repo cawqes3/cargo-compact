@@ -78,12 +78,35 @@ pub fn toolchain_matches(target_dir: &Path, requested: Option<&str>) -> bool {
     };
     let stored = stored.trim().to_string();
     if stored.is_empty() {
-        return true;
+        return false;
     }
-    let Some(now) = requested.and_then(toolchain_version) else {
-        return true;
+    // No `+toolchain`: the build will use whatever `rustc` resolves to, which
+    // is exactly what this asks. Returning "unknown, allow" here restored
+    // 1.97 artifacts into a 1.94 build and failed with E0514.
+    let now = match requested {
+        Some(name) => toolchain_version(name),
+        None => default_toolchain_version(),
     };
-    now == stored
+    match now {
+        Some(now) => now == stored,
+        // Cannot establish the running toolchain: do not risk an unlinkable
+        // tree. A cold build is slow but correct; a bad restore is neither.
+        None => false,
+    }
+}
+
+/// Version of the `rustc` a plain `cargo build` would use.
+fn default_toolchain_version() -> Option<String> {
+    let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
+    let out = std::process::Command::new(rustc)
+        .arg("-vV")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find(|l| l.starts_with("release:"))
+        .map(|l| l.trim_start_matches("release:").trim().to_string())
 }
 
 /// Record the toolchain that just built this tree.

@@ -550,7 +550,13 @@ fn target_dir_for(rest: &[String]) -> Option<std::path::PathBuf> {
     if let Some(v) = std::env::var_os("CARGO_TARGET_DIR") {
         return Some(std::path::PathBuf::from(v));
     }
-    // No explicit choice: use the nearest manifest, exactly as cargo would.
+    // From a workspace member, cargo uses the *workspace root* target dir, not
+    // the nearest manifest's. Guessing "nearest Cargo.toml" restored into
+    // `<member>/target` while cargo built into `<root>/target`, so ask cargo
+    // itself and fall back to the walk only if it cannot answer.
+    if let Some(root) = workspace_root() {
+        return Some(root.join("target"));
+    }
     let cwd = std::env::current_dir().ok()?;
     let mut cur = Some(cwd.as_path());
     while let Some(d) = cur {
@@ -560,6 +566,26 @@ fn target_dir_for(rest: &[String]) -> Option<std::path::PathBuf> {
         cur = d.parent();
     }
     None
+}
+
+/// Ask cargo for the workspace root that owns this directory.
+///
+/// `locate-project --workspace` resolves membership from cargo's own rules,
+/// including `workspace.exclude` and `[package] workspace`, which a directory
+/// walk cannot. Returns `None` outside a project or when cargo is unavailable,
+/// in which case the caller falls back to the walk.
+fn workspace_root() -> Option<std::path::PathBuf> {
+    let cargo = real_cargo().ok()?;
+    let out = std::process::Command::new(cargo)
+        .args(["locate-project", "--workspace", "--message-format", "plain"])
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let manifest = text.lines().next()?.trim();
+    let manifest = std::path::Path::new(manifest);
+    manifest.parent().map(std::path::Path::to_path_buf)
 }
 
 /// Restore `target/` from its archive if the tree is missing or incomplete.

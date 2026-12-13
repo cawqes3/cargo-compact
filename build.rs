@@ -63,7 +63,7 @@ fn main() {
     // 94 MB next to the tree and actually freeing it — measured: without the
     // wait, deleting here broke the next build with `extern location for zstd
     // does not exist`.
-    let mut cmd = Command::new(exe);
+    let mut cmd = Command::new(&exe);
     cmd.args(["daemon", "--detach", "--idle", "0", "--target-dir"])
         .arg(&target_dir);
     // Deletion is only safe when something puts the tree back. That is the
@@ -71,7 +71,7 @@ fn main() {
     // delete a user's target/ and hand them a cold rebuild, which is not a
     // library's call to make. So: reclaim when the shim is in place, archive
     // only when it is not.
-    if shim_installed() {
+    if shim_installed(&exe) {
         cmd.arg("--swap");
     }
     if let Some(pid) = parent_pid() {
@@ -98,17 +98,16 @@ fn main() {
 /// PATH than the real toolchain. Checked rather than assumed: deleting a tree
 /// that nothing will restore is the one mistake this crate must never make by
 /// default. An explicit `CARGO_COMPACT_SWAP=1` overrides the detection.
-fn shim_installed() -> bool {
+fn shim_installed(exe: &Path) -> bool {
     if std::env::var_os("CARGO_COMPACT_SWAP").is_some() {
         return true;
     }
     let Ok(path) = std::env::var("PATH") else {
         return false;
     };
-    let Ok(me) = std::env::current_exe() else {
-        return false;
-    };
-    let me = me.canonicalize().unwrap_or(me);
+    // `current_exe()` inside a build script is the build-script binary, not the
+    // compactor, so identity has to come from the path already resolved above.
+    let me = exe.canonicalize().unwrap_or_else(|_| exe.to_path_buf());
     // The shim is named `cargo`, not `cargo-compact`: it works by shadowing.
     let shim = if exe_name() == "cargo-compact.exe" {
         "cargo.exe"
