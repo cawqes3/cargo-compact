@@ -102,7 +102,15 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
             }
             "--threads" => args.threads = argv.next().and_then(|v| v.parse().ok()),
             "--idle" => args.idle = argv.next().and_then(|v| v.parse().ok()),
-            "--wait-pid" => args.wait_pid = argv.next().and_then(|v| v.parse().ok()),
+            "--wait-pid" => {
+                // A typo must not silently mean "no wait": that turns a
+                // guarded delete into an unguarded one while cargo is running.
+                let raw = argv.next().unwrap_or_default();
+                match raw.parse::<u32>() {
+                    Ok(pid) if pid > 0 => args.wait_pid = Some(pid),
+                    _ => return Err(format!("invalid --wait-pid {raw}")),
+                }
+            }
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             other => positional.push(other.to_string()),
         }

@@ -202,6 +202,22 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
             idle.as_secs()
         );
     }
+    // `--dry-run` means nothing may be changed. The daemon is the one command
+    // that can delete the tree, so it is the one command that must honour this
+    // before waiting, sweeping, or packing.
+    if f.dry_run() {
+        if !f.quiet() {
+            eprintln!(
+                "cargo-compact: dry run; would pack{}{} for {}",
+                if f.swap() { " and swap" } else { "" },
+                a.wait_pid
+                    .map(|p| format!(" after pid {p}"))
+                    .unwrap_or_default(),
+                t.display()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
     // The build that spawned us is still running. Waiting for it to exit is
     // what makes plain `cargo build` able to reclaim safely: deleting while the
     // parent links removes artifacts it is still waiting on (measured as
@@ -241,19 +257,29 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `ESRCH` from POSIX: the only errno that proves a pid is gone.
+const ESRCH: i32 = 3;
+
 /// Block until `pid` is gone. Returns false if it outlives the wait budget.
 ///
 /// `kill(pid, 0)` is the only portable-enough existence probe without pulling
 /// in a process crate: signal 0 performs the permission and existence checks
-/// and delivers nothing. ESRCH means gone, EPERM means alive but not ours.
+/// and delivers nothing.
+///
+/// Only `ESRCH` proves the process is gone. `EPERM` means it exists but belongs
+/// to another user, and any other errno is inconclusive. Treating those as
+/// "finished" would delete the tree while cargo is still linking it, which is
+/// the failure this wait exists to prevent.
 #[cfg(unix)]
 fn wait_for_exit(pid: u32) -> bool {
     let deadline = std::time::Instant::now() + WAIT_BUDGET;
     loop {
         // SAFETY: signal 0 is a pure existence probe; it has no side effects.
-        let alive = unsafe { libc_kill(pid as i32, 0) } == 0;
-        if !alive {
-            return true;
+        if unsafe { libc_kill(pid as i32, 0) } != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(ESRCH) {
+                return true;
+            }
         }
         if std::time::Instant::now() >= deadline {
             return false;
