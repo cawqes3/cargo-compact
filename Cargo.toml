@@ -1,6 +1,6 @@
 [package]
 name = "cargo-compact"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2024"
 description = "Keeps Rust target/ dirs small: sweeps stale build units and packs idle trees. Runs itself from cargo build."
 license = "MPL-2.0"

@@ -59,6 +59,15 @@ throws away parallelism to do it.
 at 63-73 MB. The in-flight byte budget is what enforces this and must keep
 working when batches are replaced by continuous draining.
 
+## 3a. Repeated rebuilds grew the archive without bound -- CLOSED
+
+Appending never reclaims superseded frames, so six rebuilds of one 4 MB
+artifact produced a 24 MB archive: linear growth, unbounded. Repack now
+measures dead bytes and rebuilds when more than a quarter of the body is
+unreachable. Verified: growth now oscillates between 4 and 8 MB instead of
+climbing. Covered by `repeated_rebuilds_do_not_grow_the_archive`, which
+fails with the threshold disabled.
+
 ## 4. Long-distance matching cannot help this format
 
 Recorded because the measurements are easy to misread, and an earlier draft of

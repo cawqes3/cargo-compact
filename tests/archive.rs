@@ -334,3 +334,34 @@ fn failed_pack_leaves_no_temp_archive() {
     assert!(!arch.exists(), "a failed pack must not publish an archive");
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Appending never reclaims superseded frames, so repeated rebuilds used to
+/// grow the archive without bound: six rebuilds of one 4 MB artifact left a
+/// 24 MB archive. Dead bytes must trigger a rebuild instead.
+#[test]
+fn repeated_rebuilds_do_not_grow_the_archive() {
+    let d = scratch("growth");
+    let arch = d.join("a.ccar");
+    let body: Vec<u8> = (0..4096u32).flat_map(|b| b.to_le_bytes()).collect();
+    write(&d, "big.bin", &body);
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let first = fs::metadata(&arch).unwrap().len();
+
+    // Replace the artifact and repack several times, the way repeated builds do.
+    for round in 0..6u8 {
+        let mut changed = body.clone();
+        changed[0] = round;
+        write(&d, "big.bin", &changed);
+        pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    }
+
+    let now = fs::metadata(&arch).unwrap().len();
+    assert!(
+        now < first * 3,
+        "archive grew without bound: {first} -> {now} bytes after 6 rebuilds"
+    );
+    let out = d.join("restored");
+    extract_all(&arch, &out, false).unwrap();
+    assert_eq!(fs::read(out.join("big.bin")).unwrap().len(), body.len());
+    let _ = fs::remove_dir_all(&d);
+}

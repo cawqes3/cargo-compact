@@ -183,7 +183,19 @@ pub fn pack_dir(
     // Appending in place is what makes a one-file change cheap: a reused frame
     // stays at its current offset and is never copied, so a repack writes only
     // the frames that changed plus the index.
-    let appending = if old_file.is_some() { append_start(archive, previous) } else { None };
+    //
+    // Appending never reclaims superseded frames, so a tree that is rebuilt
+    // repeatedly grows the archive without bound — six rebuilds of one 4 MB
+    // artifact produced a 24 MB archive. When dead bytes dominate, fall back to
+    // a full rebuild, which copies only the live frames into a fresh file.
+    let mut appending = if old_file.is_some() { append_start(archive, previous) } else { None };
+    if let Some(at) = appending {
+        let dead = dead_bytes(archive, &old_entries);
+        // More than a quarter of the body is unreachable: rebuild instead.
+        if dead * 4 > at {
+            appending = None;
+        }
+    }
     let mut sink = Sink::open(archive, appending, old_file.as_ref())?;
 
     let mut stats = PackStats::default();
@@ -412,6 +424,15 @@ fn append_start(archive: &Path, previous: Option<&Path>) -> Option<u64> {
     }
     let len = fs::metadata(archive).ok()?.len();
     (len >= format::HEADER_LEN as u64).then(|| index_offset(archive).ok())?
+}
+
+/// Bytes of the archive body that no live entry points at plus the gap between
+/// the end of the live frames and the index. Appending leaves old frames
+/// behind, so this is what a compaction would reclaim.
+fn dead_bytes(archive: &Path, old: &[Entry]) -> u64 {
+    let Ok(at) = index_offset(archive) else { return 0 };
+    let live: u64 = old.iter().map(|e| e.comp_len).sum();
+    at.saturating_sub(live)
 }
 
 /// Offset of the index inside `archive`, read from its footer.
