@@ -173,38 +173,10 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
     // untouched, and the rename itself is atomic.
     let staged = out.with_extension("ccar.tmp");
     remove_if_present(&staged);
-    let stats = match archive::pack_dir(target_dir, &staged, level, threads, previous.as_deref()) {
-        Ok(s) => s,
-        Err(e) => {
-            remove_if_present(&staged);
-            return Err(io::Error::other(format!("{e}; target/ kept")));
-        }
-    };
-    if stats.files == 0 {
-        remove_if_present(&staged);
-        if previous.is_some() {
-            return Err(io::Error::other(
-                "no regular files to archive; kept the previous archive and target/",
-            ));
-        }
-        return Err(io::Error::other("empty archive; refusing to delete target"));
-    }
-    // The idle fast path returns without writing anything, so there is nothing
-    // to publish: the existing archive already is the answer. Only a real write
-    // produced a staged file, and only then does the rename mean anything.
-    if staged.is_file() {
-        fs::rename(&staged, &out).map_err(|e| {
-            remove_if_present(&staged);
-            io::Error::other(format!("cannot publish archive ({e}); target/ kept"))
-        })?;
-    }
-    // Record which rustc produced these artifacts so a restore under a
-    // different toolchain is skipped instead of breaking the build with E0514.
-    // Read from cargo's own `.rustc_info.json`: the pack has no idea which
-    // toolchain a `+1.97` or `rust-toolchain.toml` selected, and cargo does.
-    if let Some(id) = packed_toolchain(target_dir) {
-        write_toolchain(target_dir, &id);
-    }
+    let stats = pack_staged(target_dir, &staged, level, threads, previous.as_deref())?;
+    reject_empty(&staged, &stats, previous.is_some())?;
+    publish(&staged, &out)?;
+    record_toolchain(target_dir);
     // The format stores regular files and directories. A symlink or special
     // file is not representable, so the archive is provably incomplete and the
     // source must survive; deleting it here is how a tree silently loses files.
@@ -221,7 +193,66 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
     Ok(stats)
 }
 
-/// Prove the archive can stand in for the tree, and refuse otherwise.
+/// Run the pack into the staging path, mapping failures to the caller's terms.
+fn pack_staged(
+    target_dir: &Path,
+    staged: &Path,
+    level: Level,
+    threads: u32,
+    previous: Option<&Path>,
+) -> io::Result<PackStats> {
+    match archive::pack_dir(target_dir, staged, level, threads, previous) {
+        Ok(s) => Ok(s),
+        Err(e) => {
+            remove_if_present(staged);
+            Err(io::Error::other(format!("{e}; target/ kept")))
+        }
+    }
+}
+
+/// Refuse to publish an archive that describes nothing.
+///
+/// A directory-only tree restores none of the files that used to be there, so
+/// the previous archive is kept instead of being replaced by an empty one.
+fn reject_empty(staged: &Path, stats: &PackStats, had_previous: bool) -> io::Result<()> {
+    if stats.files > 0 {
+        return Ok(());
+    }
+    remove_if_present(staged);
+    if had_previous {
+        return Err(io::Error::other(
+            "no regular files to archive; kept the previous archive and target/",
+        ));
+    }
+    Err(io::Error::other("empty archive; refusing to delete target"))
+}
+
+/// Move a written staging file into place.
+///
+/// The idle fast path returns without writing anything, so there is nothing to
+/// publish: the existing archive already is the answer. Only a real write
+/// produced a staged file, and only then does the rename mean anything.
+fn publish(staged: &Path, out: &Path) -> io::Result<()> {
+    if !staged.is_file() {
+        return Ok(());
+    }
+    fs::rename(staged, out).map_err(|e| {
+        remove_if_present(staged);
+        io::Error::other(format!("cannot publish archive ({e}); target/ kept"))
+    })
+}
+
+/// Record which rustc produced these artifacts so a restore under a different
+/// toolchain is skipped instead of breaking the build with E0514.
+///
+/// Read from cargo's own `.rustc_info.json`: the pack has no idea which
+/// toolchain a `+1.97` or `rust-toolchain.toml` selected, and cargo does.
+fn record_toolchain(target_dir: &Path) {
+    if let Some(id) = packed_toolchain(target_dir) {
+        write_toolchain(target_dir, &id);
+    }
+}
+
 ///
 /// Three separate questions, all answered before the only copy is renamed:
 /// is the index well-formed, do the frames actually decode, and is the live
