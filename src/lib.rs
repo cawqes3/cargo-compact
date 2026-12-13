@@ -8,6 +8,7 @@
 pub mod archive;
 mod artifact;
 pub mod cargo_config;
+mod compress;
 pub mod extract;
 pub mod format;
 mod level;
