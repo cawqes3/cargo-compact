@@ -30,10 +30,10 @@ impl Drop for Lock {
     fn drop(&mut self) {
         // The file itself is removed too, so a later run starts clean. The
         // unlink races nobody: the lock is advisory and scoped to this fd.
-        if let Err(e) = fs::remove_file(&self.path) {
-            if e.kind() != io::ErrorKind::NotFound {
-                eprintln!("cargo-compact: could not remove {}: {e}", self.path.display());
-            }
+        if let Err(e) = fs::remove_file(&self.path)
+            && e.kind() != io::ErrorKind::NotFound
+        {
+            eprintln!("cargo-compact: could not remove {}: {e}", self.path.display());
         }
     }
 }

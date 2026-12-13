@@ -46,7 +46,15 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         Ok(s) => s,
         Err(e) => return Err(io::Error::other(format!("{e}; target/ kept"))),
     };
-    if stats.archive_bytes == 0 || stats.files == 0 {
+    // A tree with no regular files is not a reason to throw away the only copy
+    // of what used to be there. The archive just written describes an empty
+    // tree, which restores nothing, so keep the previous one instead.
+    if stats.files == 0 {
+        if previous.is_some() {
+            return Err(io::Error::other(
+                "no regular files to archive; kept the previous archive and target/",
+            ));
+        }
         remove_if_present(&out);
         return Err(io::Error::other("empty archive; refusing to delete target"));
     }
@@ -60,6 +68,38 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         )));
     }
     if swap {
+        // Never delete a tree until the archive has been proven readable. A
+        // pack can return success while still producing something `unpack`
+        // rejects (an inherited frame span pointing past EOF, a truncated
+        // write). Checking here is the last chance before the data is gone.
+        let entries = archive::read_index(&out)
+            .map_err(|e| io::Error::other(format!("archive is unreadable ({e}); target/ kept")))?;
+        let files = entries.iter().filter(|e| !e.is_dir()).count() as u64;
+        let len = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
+        for e in entries.iter().filter(|e| !e.is_dir()) {
+            if e.comp_off.saturating_add(e.comp_len) > len {
+                return Err(io::Error::other(format!(
+                    "archive index for {} points past the end of the file; target/ kept",
+                    e.path
+                )));
+            }
+        }
+        if files == 0 {
+            return Err(io::Error::other("archive has no files; target/ kept"));
+        }
+        // The pack lock is advisory and cargo never takes it, so a build can
+        // still be writing into the tree. Anything that appeared or changed
+        // after the walk is not in the archive and must not be deleted.
+        let drifted = archive::drift_after_pack(target_dir, &out)
+            .map_err(|e| io::Error::other(format!("cannot verify archive coverage ({e}); target/ kept")))?;
+        if !drifted.is_empty() {
+            let sample: Vec<&str> = drifted.iter().take(5).map(|s| s.as_str()).collect();
+            return Err(io::Error::other(format!(
+                "{} file(s) changed during the pack ({}); archive written but target/ kept",
+                drifted.len(),
+                sample.join(", ")
+            )));
+        }
         // Rename before deleting: atomic, and on Windows a still-open file only
         // delays cleanup rather than failing the swap.
         let doomed = target_dir.with_extension("cargo-compact-removing");

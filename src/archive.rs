@@ -8,7 +8,7 @@ use std::fs::{self, File};
 use std::collections::VecDeque;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::Mutex;
+use std::sync::{Condvar, Mutex};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -133,6 +133,9 @@ pub fn read_index(archive: &Path) -> io::Result<Vec<Entry>> {
     let mut footer = [0u8; format::FOOTER_LEN];
     f.read_exact(&mut footer)?;
     let index_off = format::parse_footer(&footer)?;
+    if index_off < format::HEADER_LEN as u64 || index_off > len - format::FOOTER_LEN as u64 {
+        return Err(io::Error::other("archive footer names an index outside the file"));
+    }
     f.seek(SeekFrom::Start(index_off))?;
     let index_len = (len - format::FOOTER_LEN as u64 - index_off) as usize;
     let mut buf = vec![0u8; index_len];
@@ -149,11 +152,22 @@ pub fn pack_dir(
     threads: u32,
     previous: Option<&Path>,
 ) -> io::Result<PackStats> {
-    // Borrowed view: entries stay in the decoded vector, lookups are by &str.
-    // No path is cloned, and the sort lets `binary_search_by` do the matching.
-    let mut old_entries = previous.and_then(|p| read_index(p).ok()).unwrap_or_default();
+    // One validated read of the previous archive decides everything that
+    // follows: which frames are reusable, where new frames may be appended, and
+    // whether appending is safe at all. Deciding append eligibility from the
+    // footer alone would accept an archive whose header or index is unreadable
+    // and then keep that broken header, so a repack could report success while
+    // `unpack` still rejects the result.
+    let mut old_entries = Vec::new();
+    let mut old_file = None;
+    if let Some(prev) = previous
+        && let Ok(entries) = read_index(prev)
+        && let Ok(file) = File::open(prev)
+    {
+        old_entries = entries;
+        old_file = Some(file);
+    }
     old_entries.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
-    let old_file = previous.filter(|p| p.is_file()).and_then(|p| File::open(p).ok());
 
     let files = walk(root);
     // Nothing changed: every path is present with the same size and mtime. The
@@ -168,9 +182,8 @@ pub fn pack_dir(
 
     // Appending in place is what makes a one-file change cheap: a reused frame
     // stays at its current offset and is never copied, so a repack writes only
-    // the frames that changed plus the index. The old footer is overwritten
-    // last, so an interrupted repack leaves the previous archive readable.
-    let appending = append_start(archive, previous);
+    // the frames that changed plus the index.
+    let appending = if old_file.is_some() { append_start(archive, previous) } else { None };
     let mut sink = Sink::open(archive, appending, old_file.as_ref())?;
 
     let mut stats = PackStats::default();
@@ -179,25 +192,67 @@ pub fn pack_dir(
     // Deciding what to do with each file is cheap: a stat, a binary search, and
     // for the slow path a read. Only compression is expensive, so decisions are
     // made here serially and the resulting payloads are compressed in parallel.
-    let plans: Vec<Plan> = files
+    let decisions: Vec<Plan> = files
         .into_iter()
         .map(|item| plan_item(item, &old_entries, &ctx, &mut stats))
         .collect::<io::Result<_>>()?;
-    let mut fresh = compress_many(&plans, level, threads);
-    for plan in plans {
-        match plan {
-            Plan::Skip => stats.unsupported += 1,
-            Plan::Dir(entry) => entries.push(entry),
-            Plan::Reused { entry, off, len } => {
-                sink.reuse(&entry)?;
-                // The frame stays where it was, so the entry must name that
-                // offset: the slow path builds its entry from the file.
-                entries.push(Entry { comp_off: off, comp_len: len, ..entry });
-            }
-            Plan::Fresh { entry, .. } => {
-                let compressed = fresh.pop_front().unwrap_or_default();
-                let at = sink.fresh(&compressed)?;
-                entries.push(Entry { comp_off: at, comp_len: compressed.len() as u64, ..entry });
+    // Frames are written batch by batch instead of all at the end. Holding every
+    // compressed payload would make peak memory scale with the tree, which is
+    // exactly the cost this tool is supposed to remove.
+    let sizes = batch_sizes(&decisions);
+    let mut decisions = decisions.into_iter();
+    for n in sizes {
+        let batch: Vec<Plan> = decisions.by_ref().take(n).collect();
+        let mut frames = compress_many(&batch, level, threads)?;
+        for plan in batch {
+            match plan {
+                Plan::Skip => stats.unsupported += 1,
+                Plan::Dir(entry) => entries.push(entry),
+                Plan::Reused { entry, off, len } => {
+                    // The slow path builds `entry` from the file, so it has no
+                    // frame offset of its own; `off`/`len` are the source span.
+                    // Handing the sink the bare entry would point it at offset
+                    // zero. In append mode the frame never moves, so `at ==
+                    // off`; a rebuild copies it, and the copy is what the index
+                    // must name.
+                    let source = Entry { comp_off: off, comp_len: len, ..entry };
+                    let at = sink.reuse(&source)?;
+                    entries.push(Entry { comp_off: at, ..source });
+                }
+                Plan::Fresh { entry, .. } => {
+                    let outcome = frames.pop_front().ok_or_else(|| {
+                        io::Error::other(format!("no compressed frame produced for {}", entry.path))
+                    })?;
+                    match outcome {
+                        // The worker read the file and found the bytes
+                        // unchanged, so the old frame is kept — the same
+                        // decision planning used to make, minus the extra read.
+                        Outcome::Reuse(old) => {
+                            stats.reused += 1;
+                            stats.recompressed = stats.recompressed.saturating_sub(1);
+                            let source = Entry {
+                                comp_off: old.comp_off,
+                                comp_len: old.comp_len,
+                                ..entry
+                            };
+                            let at = sink.reuse(&source)?;
+                            entries.push(Entry { comp_off: at, ..source });
+                        }
+                        Outcome::Fresh(payload) => {
+                            let at = sink.fresh(&payload.frame)?;
+                            // Length and hash come from the same bytes as the
+                            // frame, so a file rewritten mid-pack cannot leave
+                            // a stale identity.
+                            entries.push(Entry {
+                                raw_len: payload.raw_len,
+                                hash: payload.hash,
+                                comp_off: at,
+                                comp_len: payload.frame.len() as u64,
+                                ..entry
+                            });
+                        }
+                    }
+                }
             }
         }
     }
@@ -207,8 +262,24 @@ pub fn pack_dir(
     sink.file.seek(SeekFrom::Start(index_at))?;
     sink.file.write_all(&index)?;
     sink.file.write_all(&format::footer(index_at))?;
-    sink.file.flush()?;
+    // Truncate before the swap: the reader finds the index by seeking from the
+    // physical end, so a stale tail would hide the footer just written.
+    let end = index_at + index.len() as u64 + format::FOOTER_LEN as u64;
+    sink.commit_end(end)?;
+    // Make the bytes durable before the caller is allowed to delete the tree.
+    // `flush` on a raw `File` does nothing; only `sync_all` forces the data out.
+    // Without this, a power loss between the rename and the writeback leaves an
+    // archive that was reported as written but does not exist on disk.
+    sink.file.sync_all()?;
+    // Only now does the archive stop pointing at the old index. Up to this
+    // exact point, an interrupted run leaves the previous archive readable.
     sink.finish(archive, appending)?;
+    if appending.is_none() {
+        // A rename is only durable once the directory entry itself is synced.
+        if let Some(dir) = archive.parent().and_then(|p| File::open(p).ok()) {
+            dir.sync_all()?;
+        }
+    }
     stats.archive_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
     Ok(stats)
 }
@@ -257,19 +328,41 @@ impl<'a> Sink<'a> {
         Ok(at)
     }
 
-    /// Keep a reused frame where it already is. Only a non-append build has to
-    /// copy it, because there the frame is not yet in the output file.
+    /// Keep a reused frame where it already is, and return the offset it now
+    /// occupies in the output. Only a non-append build has to copy it, because
+    /// there the frame is not yet in the output file. In that case the frame
+    /// moves, so the caller must index the copy, not the original.
     fn reuse(&mut self, old: &Entry) -> io::Result<u64> {
         if !self.appending {
+            let at = self.cursor;
             if let Some(src) = self.src {
-                let at = self.cursor;
                 self.file.seek(SeekFrom::Start(at))?;
                 copy_span(src, &mut self.file, old.comp_off, old.comp_len)?;
-                self.cursor = at + old.comp_len;
+            } else {
+                // Nothing to copy from: a rebuild without the previous bytes
+                // cannot reuse the frame, and indexing it would point at
+                // garbage. Fail instead of writing an unreadable archive.
+                return Err(io::Error::other(format!(
+                    "cannot reuse {} without the previous archive open",
+                    old.path
+                )));
             }
+            self.cursor = at + old.comp_len;
+            self.high_water = self.high_water.max(self.cursor);
+            return Ok(at);
         }
         self.high_water = self.high_water.max(old.comp_off + old.comp_len);
         Ok(old.comp_off)
+    }
+
+    /// Make the committed file end exactly at the new footer.
+    ///
+    /// The reader locates the index by seeking from the physical end of the
+    /// file, so a repack that removes entries would otherwise leave the old
+    /// footer past the new one and every later read would find stale offsets.
+    fn commit_end(&mut self, end: u64) -> io::Result<()> {
+        self.file.set_len(end)?;
+        Ok(())
     }
 
     fn finish(self, archive: &Path, appending: Option<u64>) -> io::Result<()> {
@@ -303,23 +396,60 @@ fn index_offset(archive: &Path) -> io::Result<u64> {
     format::parse_footer(&footer)
 }
 
+/// Re-walk `root` and report any file that appeared or changed since the
+/// archive was written.
+///
+/// This is the guard against deleting a tree that a concurrent `cargo build`
+/// was still writing into. The pack lock is advisory and cargo never takes it,
+/// so a build can create `incremental/` entries between the walk inside
+/// `pack_dir` and the `remove_dir_all` in `packer`. Anything found here was not
+/// archived and must not be destroyed.
+pub fn drift_after_pack(root: &Path, archive: &Path) -> io::Result<Vec<String>> {
+    let entries = read_index(archive)?;
+    let mut known: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
+    known.sort_unstable();
+    let mut out = Vec::new();
+    for item in walk(root) {
+        let Ok(idx) = known.binary_search(&item.rel.as_str()) else {
+            out.push(item.rel);
+            continue;
+        };
+        if item.kind != Kind::File {
+            continue;
+        }
+        let prev = &entries[idx];
+        let Ok(meta) = fs::metadata(&item.path) else {
+            out.push(item.rel);
+            continue;
+        };
+        let (_, sec, nsec) = entry_meta(&meta);
+        if prev.raw_len != meta.len() || prev.mtime_sec != sec || prev.mtime_nsec != nsec {
+            out.push(item.rel);
+        }
+    }
+    Ok(out)
+}
+
 /// True when the tree on disk is exactly what the previous archive recorded:
 /// same path set, and every file with identical size and mtime.
-fn unchanged(files: &[Item], old: &[Entry]) -> bool {
-    if files.len() != old.len() {
+fn unchanged(files: &[Item], old: &[Entry]) -> bool {    if files.len() != old.len() {
         return false;
     }
-    files.iter().all(|item| {
-        let Some(prev) = old_entry(old, item.rel.as_str()) else { return false };
-        if item.kind == Kind::Dir {
-            return prev.is_dir();
+    files.iter().all(|item| match item.kind {
+        // The archive cannot restore this, so the tree is not already archived
+        // no matter what the metadata says. Treating it as a regular file would
+        // let a symlink pass on the size and mtime of its target.
+        Kind::Unsupported => false,
+        Kind::Dir => old_entry(old, item.rel.as_str()).is_some_and(|prev| prev.is_dir()),
+        Kind::File => {
+            let Some(prev) = old_entry(old, item.rel.as_str()) else { return false };
+            if prev.is_dir() {
+                return false;
+            }
+            let Ok(meta) = fs::metadata(&item.path) else { return false };
+            let (_, sec, nsec) = entry_meta(&meta);
+            prev.raw_len == meta.len() && prev.mtime_sec == sec && prev.mtime_nsec == nsec
         }
-        if prev.is_dir() {
-            return false;
-        }
-        let Ok(meta) = fs::metadata(&item.path) else { return false };
-        let (_, sec, nsec) = entry_meta(&meta);
-        prev.raw_len == meta.len() && prev.mtime_sec == sec && prev.mtime_nsec == nsec
     })
 }
 
@@ -330,57 +460,186 @@ fn old_entry<'a>(old: &'a [Entry], path: &str) -> Option<&'a Entry> {
         .map(|i| &old[i])
 }
 
-/// Compress every `Plan::Fresh` payload, returning them in plan order.
+/// A compressed frame together with the identity of the bytes it came from.
+struct Payload {
+    frame: Vec<u8>,
+    raw_len: u64,
+    hash: u64,
+}
+
+/// Compress every `Plan::Fresh` payload in a batch, returning them in plan order.
 ///
-/// Work is split across `threads` threads by an atomic index rather than by
-/// chunking, so one huge artifact does not stall the others. With one thread
-/// this degenerates to a plain loop over the same list.
-fn compress_many(plans: &[Plan], level: Level, threads: u32) -> VecDeque<Vec<u8>> {
-    let jobs: Vec<&Path> = plans
+/// A batch is capped at [`BATCH_BYTES`] of input, so the compressed output held
+/// at once is bounded by that budget however big the tree is. Work is split
+/// across `threads` threads by an atomic index rather than by chunking, so one
+/// huge artifact does not stall the others.
+fn compress_many(plans: &[Plan], level: Level, threads: u32) -> io::Result<VecDeque<Outcome>> {
+    let jobs: Vec<(&Path, u64, Option<&Entry>)> = plans
         .iter()
         .filter_map(|p| match p {
-            Plan::Fresh { path, .. } => Some(path.as_path()),
+            Plan::Fresh { path, entry, prev } => {
+                Some((path.as_path(), entry.raw_len, prev.as_ref()))
+            }
             _ => None,
         })
         .collect();
     if jobs.is_empty() {
-        return VecDeque::new();
+        return Ok(VecDeque::new());
     }
     let workers = (threads as usize).clamp(1, jobs.len());
     if workers == 1 {
-        return jobs.iter().filter_map(|p| compress_file(p, level).ok()).collect();
+        return jobs
+            .iter()
+            .map(|(p, _, prev)| compress_file(p, *prev, level))
+            .collect::<io::Result<Vec<Outcome>>>()
+            .map(VecDeque::from);
     }
-    // Each worker opens and reads the file itself, so at most `workers` raw
-    // artifacts exist at once. Materialising every payload up front would hold
-    // the whole tree in memory and defeat the streaming restore path.
+    // A worker reads its file into memory before compressing it, so without a
+    // cap peak memory would be `workers * largest_artifact` and grow with the
+    // thread count — the opposite of what this tool is for on a small VM. The
+    // budget is shared: workers block until the bytes are free, which keeps
+    // every thread busy on small files while a large one is in flight.
+    let budget = InFlight::new(INFLIGHT_BYTES);
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<Option<Vec<u8>>>> = Mutex::new(vec![None; jobs.len()]);
+    let blank = || (0..jobs.len()).map(|_| None).collect::<Vec<_>>();
+    let results: Mutex<Vec<Option<Result<Outcome, String>>>> = Mutex::new(blank());
     std::thread::scope(|scope| {
         for _ in 0..workers {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some(path) = jobs.get(i) else { break };
-                if let Ok(frame) = compress_file(path, level) {
-                    if let Ok(mut slots) = results.lock() {
-                        slots[i] = Some(frame);
-                    }
+                let Some((path, raw_len, prev)) = jobs.get(i) else { break };
+                let ticket = budget.acquire(*raw_len);
+                let outcome = compress_file(path, *prev, level)
+                    .map_err(|e| format!("{}: {e}", path.display()));
+                budget.release(ticket);
+                if let Ok(mut slots) = results.lock() {
+                    slots[i] = Some(outcome);
                 }
             });
         }
     });
-    results.into_inner().unwrap_or_default().into_iter().flatten().collect()
+    let slots = results
+        .into_inner()
+        .map_err(|_| io::Error::other("compression worker panicked"))?;
+    slots
+        .into_iter()
+        .map(|slot| match slot {
+            Some(Ok(payload)) => Ok(payload),
+            Some(Err(e)) => Err(io::Error::other(e)),
+            None => Err(io::Error::other("compression worker skipped a file")),
+        })
+        .collect()
 }
 
-/// Read one file and compress it. The buffer is dropped before the worker moves
-/// on, so peak memory is `threads * largest_artifact`, not the whole tree.
-fn compress_file(path: &Path, level: Level) -> io::Result<Vec<u8>> {
+/// Read one file and hash it in the same pass, then compress. Hashing here
+/// rather than at planning time means the entry's length and hash describe
+/// exactly the bytes that were compressed, even if a build rewrote the file
+/// between planning and this read.
+/// What a worker produced for one file: either the bytes turned out identical
+/// to the previous frame (so it is reused in place), or a fresh frame.
+enum Outcome {
+    Reuse(Entry),
+    Fresh(Payload),
+}
+
+/// Read a file once, then decide from the same buffer: if it matches the
+/// previous entry's content, reuse that frame; otherwise compress it.
+///
+/// The read happens here and only here. Planning no longer touches file
+/// contents, which removes a whole extra pass over the tree.
+fn compress_file(path: &Path, prev: Option<&Entry>, level: Level) -> io::Result<Outcome> {
     let mut raw = Vec::new();
     File::open(path)?.read_to_end(&mut raw)?;
-    compress_frame(&raw, level)
+    let raw_len = raw.len() as u64;
+    let hash = format::fnv1a(&raw);
+    // Same identity as the previous frame: keep the old bytes and skip zstd.
+    // mtime moved but content did not, which is common after a rebuild.
+    if let Some(old) = prev
+        && old.raw_len == raw_len
+        && old.hash == hash
+        && old.comp_len > 0
+    {
+        return Ok(Outcome::Reuse(old.clone()));
+    }
+    let frame = compress_frame(&raw, level)?;
+    Ok(Outcome::Fresh(Payload { frame, raw_len, hash }))
 }
 
 fn compress_frame(raw: &[u8], level: Level) -> io::Result<Vec<u8>> {
     zstd::encode_all(raw, level.get() as i32).map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Bytes of uncompressed input allowed to be resident across all compression
+/// workers at once. Combined with [`BATCH_BYTES`] this is what keeps a pack
+/// inside a fixed memory budget no matter how large the tree or the thread
+/// count is.
+const INFLIGHT_BYTES: u64 = 32 * 1024 * 1024;
+
+/// A shared byte budget. Workers reserve the size of the file they are about to
+/// read and hand the reservation back afterwards. A file larger than the whole
+/// budget is granted the entire budget, so it still runs — just alone.
+struct InFlight {
+    free: Mutex<u64>,
+    ready: Condvar,
+}
+
+impl InFlight {
+    fn new(bytes: u64) -> Self {
+        InFlight { free: Mutex::new(bytes), ready: Condvar::new() }
+    }
+
+    /// Block until `want` bytes are available, then take them. Returns the
+    /// amount actually reserved, which the caller must pass back to `release`.
+    fn acquire(&self, want: u64) -> u64 {
+        let want = want.clamp(1, INFLIGHT_BYTES);
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        while *free < want {
+            free = self.ready.wait(free).unwrap_or_else(|e| e.into_inner());
+        }
+        *free -= want;
+        want
+    }
+
+    fn release(&self, took: u64) {
+        let mut free = self.free.lock().unwrap_or_else(|e| e.into_inner());
+        *free = (*free + took).min(INFLIGHT_BYTES);
+        self.ready.notify_all();
+    }
+}
+
+/// Input bytes compressed before any output is handed back for writing.
+///
+/// This is the knob that bounds pack memory. While a wave is being compressed
+/// both the raw input (one buffer per active worker) and the resulting frames
+/// are alive at once, so peak is roughly twice this plus a fixed zstd cost.
+/// A wave larger than this would let a cold tree of poorly compressible
+/// artifacts push peak memory up in proportion to the tree.
+const BATCH_BYTES: u64 = 32 * 1024 * 1024;
+
+/// Split the plan list into consecutive batches whose fresh payloads sum to at
+/// most [`BATCH_BYTES`]. A single file larger than the budget gets a batch of
+/// its own, because a frame cannot be split across batches.
+fn batch_sizes(plans: &[Plan]) -> Vec<usize> {
+    let mut sizes = Vec::new();
+    let mut run = 0usize;
+    let mut bytes = 0u64;
+    for plan in plans {
+        let cost = match plan {
+            Plan::Fresh { entry, .. } => entry.raw_len.max(1),
+            _ => 1,
+        };
+        if run > 0 && bytes + cost > BATCH_BYTES {
+            sizes.push(run);
+            run = 0;
+            bytes = 0;
+        }
+        run += 1;
+        bytes += cost;
+    }
+    if run > 0 {
+        sizes.push(run);
+    }
+    sizes
 }
 
 /// What to do with one item, decided without writing anything. Splitting
@@ -390,7 +649,10 @@ enum Plan {
     Skip,
     Dir(Entry),
     Reused { entry: Entry, off: u64, len: u64 },
-    Fresh { entry: Entry, path: PathBuf },
+    /// `prev` travels with the job so the worker can still reuse the old frame
+    /// when the bytes turn out to be identical — the check needs the content,
+    /// which only the worker has.
+    Fresh { entry: Entry, path: PathBuf, prev: Option<Entry> },
 }
 
 /// Inspect one item and decide how its bytes will reach the archive.
@@ -428,7 +690,7 @@ fn plan_item(
                 }
                 Frame::Fresh { entry } => {
                     stats.recompressed += 1;
-                    Ok(Plan::Fresh { entry, path: item.path })
+                    Ok(Plan::Fresh { entry, path: item.path, prev: prev.cloned() })
                 }
             }
         }
@@ -495,8 +757,13 @@ fn read_at(f: &File, buf: &mut [u8], off: u64) -> io::Result<usize> {
 }
 
 /// Produce the frame for one file: reuse when provably unchanged, else compress.
+///
+/// Nothing is read here. Reading at planning time and again at compression time
+/// doubled the I/O and put every byte through a hash pass on the single
+/// planning thread. A file that is not provably unchanged is handed to a
+/// worker, which reads it once and hashes the same buffer it compresses.
 fn pack_one(
-    path: &Path,
+    _path: &Path,
     rel: &str,
     prev: Option<&Entry>,
     meta: &fs::Metadata,
@@ -515,33 +782,15 @@ fn pack_one(
         return Ok(frame);
     }
 
-    let mut raw = Vec::new();
-    File::open(path)?.read_to_end(&mut raw)?;
-    let candidate = Entry {
+    let entry = Entry {
         path: rel.to_string(),
         mode,
         mtime_sec: sec,
         mtime_nsec: nsec,
-        raw_len: raw.len() as u64,
-        hash: format::fnv1a(&raw),
+        raw_len: meta.len(),
+        hash: 0,
         comp_off: 0,
         comp_len: 0,
     };
-
-    // Slow path: mtime or size moved, so confirm by content hash first. A
-    // touched-but-identical file still reuses its frame — and the entry must
-    // carry the frame's real length, or every later offset in the index drifts.
-    if let (Some(old), Some(_src)) = (prev, ctx.old_file) {
-        if old.same_content(&candidate) {
-            let off = old.comp_off;
-            let len = old.comp_len;
-            let entry = Entry { comp_len: len, ..candidate };
-            return Ok(Frame::Reused { entry, off, len });
-        }
-    }
-
-    let entry = Entry { comp_len: 0, ..candidate };
-    // `raw` goes out of scope here; the pool re-reads the file on its own
-    // thread, which keeps this path's memory flat.
     Ok(Frame::Fresh { entry })
 }

@@ -218,3 +218,85 @@ fn incremental_hash_matches_one_shot() {
     }
     assert_eq!(h.finish(), fnv1a(data));
 }
+
+/// A repack that drops entries makes the index shorter. The reader finds the
+/// index by seeking from the physical end of the file, so the file has to end
+/// at the new footer — otherwise the old footer is still the last thing there
+/// and every later read resolves stale offsets.
+#[test]
+fn shrinking_repack_commits_the_new_footer() {
+    let d = scratch("shrink");
+    write(&d, "keep.bin", b"survivor");
+    write(&d, "drop/one.bin", &[1u8; 8192]);
+    write(&d, "drop/two.bin", &[2u8; 8192]);
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let big = fs::metadata(&arch).unwrap().len();
+
+    fs::remove_dir_all(d.join("tree/drop")).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let small = fs::metadata(&arch).unwrap().len();
+    assert!(small < big, "archive did not shrink: {big} -> {small}");
+    assert_eq!(small, stats.archive_bytes);
+
+    // The archive must now describe only the survivor, and still restore it.
+    let index = read_index(&arch).unwrap();
+    assert_eq!(index.iter().filter(|e| !e.is_dir()).count(), 1);
+    let out = d.join("restored");
+    extract_all(&arch, &out, false).unwrap();
+    assert_eq!(fs::read(out.join("keep.bin")).unwrap(), b"survivor");
+    assert!(!out.join("drop").exists(), "dropped subtree came back");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A symlink whose target has the size and mtime the archive recorded must not
+/// satisfy the idle check. If it does, the fast path reports zero unsupported
+/// entries and `--swap` deletes a link the archive cannot restore.
+#[cfg(unix)]
+#[test]
+fn symlink_cannot_pass_the_idle_check() {
+    let d = scratch("linkslow");
+    write(&d, "real.bin", b"payload");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    // Replace the file with a link to its own copy outside the tree, keeping
+    // the size and mtime the archive already recorded.
+    let outside = d.join("outside.bin");
+    fs::rename(d.join("tree/real.bin"), &outside).unwrap();
+    fs::copy(&outside, d.join("tree/real.bin")).unwrap();
+    let meta = fs::metadata(&outside).unwrap();
+    let mtime = meta.modified().unwrap();
+    fs::remove_file(d.join("tree/real.bin")).unwrap();
+    std::os::unix::fs::symlink(&outside, d.join("tree/real.bin")).unwrap();
+    fs::File::open(d.join("tree/real.bin"))
+        .unwrap()
+        .set_modified(mtime)
+        .unwrap();
+
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    assert_eq!(stats.unsupported, 1, "link was treated as already archived");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A file that appears after the archive was written must not be deleted with
+/// the rest of the tree. The pack lock is advisory and cargo never takes it, so
+/// a concurrent build can slip a new artifact in between the walk and the swap.
+#[test]
+fn drift_after_pack_reports_a_file_that_appeared_late() {
+    let d = scratch("drift");
+    write(&d, "a.bin", b"archived");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    assert!(
+        cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch).unwrap().is_empty(),
+        "clean tree reported drift"
+    );
+
+    // A build writes a new artifact after the walk.
+    write(&d, "late.bin", b"written during pack");
+    let drifted = cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch).unwrap();
+    assert_eq!(drifted, vec!["late.bin".to_string()], "late file not detected");
+    let _ = fs::remove_dir_all(&d);
+}

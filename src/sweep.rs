@@ -21,10 +21,10 @@ pub fn lock_names(lock_path: &Path) -> io::Result<HashSet<String>> {
     let text = fs::read_to_string(lock_path)?;
     for line in text.lines() {
         let line = line.trim();
-        if let Some(rest) = line.strip_prefix("name = \"") {
-            if let Some(end) = rest.find('"') {
-                set.insert(normalize_crate_name(&rest[..end]));
-            }
+        if let Some(rest) = line.strip_prefix("name = \"")
+            && let Some(end) = rest.find('"')
+        {
+            set.insert(normalize_crate_name(&rest[..end]));
         }
     }
     Ok(set)
@@ -33,10 +33,10 @@ pub fn lock_names(lock_path: &Path) -> io::Result<HashSet<String>> {
 /// Locate a usable lock: beside `target/` first, then the workspace root.
 fn live_crates(target_dir: &Path) -> Option<HashSet<String>> {
     let direct = target_dir.join("Cargo.lock");
-    if let Ok(s) = lock_names(&direct) {
-        if !s.is_empty() {
-            return Some(s);
-        }
+    if let Ok(s) = lock_names(&direct)
+        && !s.is_empty()
+    {
+        return Some(s);
     }
     let parent = target_dir.parent().unwrap_or(Path::new(".")).join("Cargo.lock");
     lock_names(&parent).ok()

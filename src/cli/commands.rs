@@ -136,7 +136,9 @@ fn doctor_cmd(t: &Path, profile: &str, f: &Flags) -> ExitCode {
     let archive = archive_path(t);
     // Compression is in-process and always available, so the useful questions
     // are "is there an archive" and "how big is it", not "is tar installed".
-    let stored = std::fs::metadata(&archive).ok().map(|m| m.len());
+    // Only a regular file counts: a directory at that path is not an archive
+    // the packer will ever read, so reporting its size would be a lie.
+    let stored = std::fs::metadata(&archive).ok().filter(|m| m.is_file()).map(|m| m.len());
     let stored_json = stored.map(|b| b.to_string()).unwrap_or_else(|| "null".into());
     if f.json() {
         println!(
@@ -164,7 +166,7 @@ fn doctor_cmd(t: &Path, profile: &str, f: &Flags) -> ExitCode {
 fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     let idle = std::time::Duration::from_secs(a.idle.unwrap_or(DEFAULT_IDLE_SECS));
     if f.detach() {
-        return detach(t, profile, idle, f);
+        return detach(t, profile, a, idle, f);
     }
     let _lock = match acquire_lock(t) {
         Ok(l) => l,
@@ -213,19 +215,34 @@ fn wait_idle(t: &Path, profile: &str, idle: std::time::Duration, f: &Flags) -> b
     }
 }
 
-fn detach(t: &Path, profile: &str, idle: std::time::Duration, f: &Flags) -> ExitCode {
+fn detach(t: &Path, profile: &str, a: &Args, idle: std::time::Duration, f: &Flags) -> ExitCode {
     let exe = match std::env::current_exe() {
         Ok(e) => e,
         Err(e) => return fail(e),
     };
-    let spawned = Command::new(exe)
-        .arg("daemon")
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
         .arg("--target-dir")
         .arg(t)
         .arg("--profile")
         .arg(profile)
         .arg("--idle")
-        .arg(idle.as_secs().to_string())
+        .arg(idle.as_secs().to_string());
+    // The child does the packing, so the caller's caps have to travel with it.
+    // Dropping them here silently turns `--threads 1` into the default.
+    if let Some(threads) = a.threads {
+        cmd.arg("--threads").arg(threads.to_string());
+    }
+    if let Some(level) = a.level {
+        cmd.arg("--level").arg(level.get().to_string());
+    }
+    if f.watch() {
+        cmd.arg("--watch");
+    }
+    if f.quiet() {
+        cmd.arg("--quiet");
+    }
+    let spawned = cmd
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
