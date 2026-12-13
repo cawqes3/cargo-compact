@@ -139,6 +139,38 @@ fn config_merge_leaves_unmarked_text_alone() {
     assert_eq!(cargo_compact::cargo_config::strip_marked_block(text), text);
 }
 
+/// Two target directories in one project used to share a single `target.ccar`,
+/// so the second build's archive overwrote the first's and a swap could delete
+/// a tree against its sibling's index.
+#[test]
+fn sibling_target_directories_get_separate_archives() {
+    let root = std::env::temp_dir().join(format!("cc-sib-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let a = root.join("target");
+    let b = root.join("target2");
+    fs::create_dir_all(&a).unwrap();
+    fs::create_dir_all(&b).unwrap();
+    fs::write(a.join("a.rlib"), b"alpha").unwrap();
+    fs::write(b.join("b.rlib"), b"beta").unwrap();
+
+    assert_ne!(
+        archive_path(&a),
+        archive_path(&b),
+        "sibling targets must not share an archive"
+    );
+    // The default layout keeps its established name.
+    assert!(archive_path(&a).ends_with("target.ccar"));
+
+    pack(&a, Level::new(1), 1, false).unwrap();
+    pack(&b, Level::new(1), 1, false).unwrap();
+    let ea = cargo_compact::archive::read_index(&archive_path(&a)).unwrap();
+    let eb = cargo_compact::archive::read_index(&archive_path(&b)).unwrap();
+    assert_eq!(ea.iter().filter(|e| !e.is_dir()).count(), 1);
+    assert_eq!(eb.iter().filter(|e| !e.is_dir()).count(), 1);
+    assert_ne!(ea[0].path, eb[0].path, "archives were mixed up");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A pack that finds no regular files must not destroy the archive that still
 /// holds the last good copy. `pack_dir` writes as it goes, so this used to
 /// replace a full archive with a directory-only index and only then reject it.

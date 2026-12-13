@@ -12,22 +12,38 @@ use std::path::{Path, PathBuf};
 
 /// Directory holding archives, sibling to `target/`.
 pub const ARCHIVE_DIR: &str = ".cargo-compact";
-/// Name of the whole-tree archive inside [`ARCHIVE_DIR`].
+/// Name of the archive for the default `target/` directory.
 pub const ARCHIVE_NAME: &str = "target.ccar";
 
-/// Name of the sidecar recording which rustc produced the archive.
-const TOOLCHAIN_FILE: &str = "target.toolchain";
+/// Directory name a target stack gets in [`ARCHIVE_DIR`].
+///
+/// One archive per target directory, not per project. `cargo build --target-dir
+/// target2` used to write the same `target.ccar` as `target/`, so two builds
+/// could clobber each other and the loser's tree was deleted against an index
+/// belonging to its sibling. The name comes from the directory itself, which
+/// keeps `target/` on the established `target.ccar` name.
+fn stem(target_dir: &Path) -> String {
+    target_dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .filter(|n| !n.is_empty() && n != "." && n != "..")
+        .unwrap_or_else(|| "target".to_string())
+}
 
 /// Where the archive for `target_dir` lives.
 pub fn archive_path(target_dir: &Path) -> PathBuf {
     let project = target_dir.parent().unwrap_or(target_dir);
-    project.join(ARCHIVE_DIR).join(ARCHIVE_NAME)
+    project
+        .join(ARCHIVE_DIR)
+        .join(format!("{}.ccar", stem(target_dir)))
 }
 
-/// Sidecar next to the archive: `<archive dir>/target.toolchain`.
+/// Sidecar next to the archive: `<archive dir>/<target dir>.toolchain`.
 fn toolchain_path(target_dir: &Path) -> PathBuf {
     let project = target_dir.parent().unwrap_or(target_dir);
-    project.join(ARCHIVE_DIR).join(TOOLCHAIN_FILE)
+    project
+        .join(ARCHIVE_DIR)
+        .join(format!("{}.toolchain", stem(target_dir)))
 }
 
 /// The rustc that built the tree, as cargo itself recorded it.

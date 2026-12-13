@@ -50,6 +50,12 @@ is deleted against a recovery index that belongs to its sibling.
 **Fix must preserve:** single-target projects must keep finding their existing
 `target.ccar`. A legacy archive must not be silently claimed by a sibling.
 
+**Fixed.** The archive name now follows the target directory name
+(`target.ccar`, `target2.ccar`, …), so a sibling build can neither clobber nor
+claim the other's index, and `target/` keeps the established name. Verified:
+two packs in one project produced `target.ccar` and `target2.ccar` with one
+entry each and distinct paths.
+
 ## 3. Compression threads reach only ~64% utilization
 
 A profile of a 0.53 s pack shows 1.36 CPU-seconds of work, i.e. 2.6 of 4 threads
