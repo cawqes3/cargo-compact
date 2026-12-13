@@ -590,7 +590,35 @@ fn extraction_refuses_a_symlinked_subdirectory() {
     let _ = fs::remove_dir_all(&d);
 }
 
-/// A file larger than the buffer threshold must take the streaming path and
+/// Verification fans out across threads; a clean archive must still pass when
+/// multiple workers share the queue, and a damaged frame must still be caught.
+#[test]
+fn verify_archive_works_with_several_workers() {
+    let d = scratch("verify-par");
+    for i in 0..8 {
+        let body: Vec<u8> = (0..2048u32)
+            .map(|n| (n as u8).wrapping_add(i as u8))
+            .collect();
+        write(&d, &format!("f{i}.bin"), &body);
+    }
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 4, None).unwrap();
+
+    cargo_compact::archive::verify_archive(&arch, 4).expect("clean archive must verify");
+
+    let mut bytes = fs::read(&arch).unwrap();
+    let entries = read_index(&arch).unwrap();
+    let e = entries.iter().find(|e| !e.is_dir()).unwrap();
+    let at = (e.comp_off + e.comp_len / 2) as usize;
+    bytes[at] ^= 0xff;
+    fs::write(&arch, &bytes).unwrap();
+
+    assert!(
+        cargo_compact::archive::verify_archive(&arch, 4).is_err(),
+        "a damaged frame passed with several workers"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
 /// still restore byte-for-byte, with no spool left behind.
 #[test]
 fn large_files_stream_and_roundtrip_without_a_spool_leak() {
