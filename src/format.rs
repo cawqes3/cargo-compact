@@ -73,7 +73,11 @@ pub struct Hash64 {
 
 impl Hash64 {
     pub fn new() -> Self {
-        Hash64 { state: HASH_SEED, tail: [0; 8], tail_len: 0 }
+        Hash64 {
+            state: HASH_SEED,
+            tail: [0; 8],
+            tail_len: 0,
+        }
     }
 
     #[inline]
@@ -96,7 +100,9 @@ impl Hash64 {
         }
         let mut words = bytes.chunks_exact(8);
         for w in words.by_ref() {
-            self.mix(u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
+            self.mix(u64::from_le_bytes([
+                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
+            ]));
         }
         let rest = words.remainder();
         self.tail[..rest.len()].copy_from_slice(rest);
@@ -202,7 +208,9 @@ impl<'a> Cursor<'a> {
     }
     fn u64(&mut self) -> io::Result<u64> {
         let b = self.take(8)?;
-        Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
+        Ok(u64::from_le_bytes([
+            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+        ]))
     }
     fn i64(&mut self) -> io::Result<i64> {
         Ok(self.u64()? as i64)
@@ -222,7 +230,16 @@ pub fn decode_index(data: &[u8]) -> io::Result<Vec<Entry>> {
         let hash = c.u64()?;
         let comp_off = c.u64()?;
         let comp_len = c.u64()?;
-        out.push(Entry { path, mode, mtime_sec, mtime_nsec, raw_len, hash, comp_off, comp_len });
+        out.push(Entry {
+            path,
+            mode,
+            mtime_sec,
+            mtime_nsec,
+            raw_len,
+            hash,
+            comp_off,
+            comp_len,
+        });
     }
     Ok(out)
 }

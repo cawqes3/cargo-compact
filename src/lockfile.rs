@@ -10,12 +10,18 @@ use std::path::{Path, PathBuf};
 /// No pid file, no `/proc` polling, and a crash cannot leave a stale lock.
 pub fn acquire_lock(target_dir: &Path) -> io::Result<Lock> {
     let path = target_dir.join(LOCK_FILE);
-    let file = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)?;
     match file.try_lock() {
         Ok(()) => Ok(Lock { path, _file: file }),
-        Err(TryLockError::WouldBlock) => {
-            Err(io::Error::new(io::ErrorKind::WouldBlock, "another cargo-compact holds it"))
-        }
+        Err(TryLockError::WouldBlock) => Err(io::Error::new(
+            io::ErrorKind::WouldBlock,
+            "another cargo-compact holds it",
+        )),
         Err(TryLockError::Error(e)) => Err(e),
     }
 }
@@ -33,7 +39,10 @@ impl Drop for Lock {
         if let Err(e) = fs::remove_file(&self.path)
             && e.kind() != io::ErrorKind::NotFound
         {
-            eprintln!("cargo-compact: could not remove {}: {e}", self.path.display());
+            eprintln!(
+                "cargo-compact: could not remove {}: {e}",
+                self.path.display()
+            );
         }
     }
 }

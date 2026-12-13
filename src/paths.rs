@@ -53,7 +53,10 @@ pub fn deps_mtime(target_dir: &Path, profile: &str) -> Option<SystemTime> {
 
 pub fn idle_for(target_dir: &Path, profile: &str, idle: Duration) -> bool {
     match deps_mtime(target_dir, profile) {
-        Some(t) => SystemTime::now().duration_since(t).map(|d| d >= idle).unwrap_or(false),
+        Some(t) => SystemTime::now()
+            .duration_since(t)
+            .map(|d| d >= idle)
+            .unwrap_or(false),
         None => true,
     }
 }
@@ -66,7 +69,9 @@ pub fn idle_for(target_dir: &Path, profile: &str, idle: Duration) -> bool {
 /// point where speed stops paying for memory, and it keeps a pack near 100 MB
 /// even when several agents run at once.
 pub fn default_threads() -> u32 {
-    let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) as u32;
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2) as u32;
     n.clamp(1, MAX_PACK_THREADS)
 }
 

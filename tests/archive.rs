@@ -1,7 +1,7 @@
+use cargo_compact::Level;
 use cargo_compact::archive::{pack_dir, read_index};
 use cargo_compact::extract::extract_all;
-use cargo_compact::format::{hash64, Hash64};
-use cargo_compact::Level;
+use cargo_compact::format::{Hash64, hash64};
 use std::fs;
 #[cfg(unix)]
 use std::os::unix::fs::MetadataExt;
@@ -130,14 +130,25 @@ fn touched_but_identical_file_keeps_index_offsets_valid() {
     let after = read_index(&arch).unwrap();
     assert_eq!(after.len(), before.len());
     for (old, new) in before.iter().zip(&after) {
-        assert_eq!(old.comp_len, new.comp_len, "frame length drifted for {}", new.path);
-        assert!(new.comp_off + new.comp_len <= stats.archive_bytes, "{} runs past the archive", new.path);
+        assert_eq!(
+            old.comp_len, new.comp_len,
+            "frame length drifted for {}",
+            new.path
+        );
+        assert!(
+            new.comp_off + new.comp_len <= stats.archive_bytes,
+            "{} runs past the archive",
+            new.path
+        );
     }
 
     let out = d.join("r");
     extract_all(&arch, &out, false).unwrap();
     assert_eq!(fs::read(out.join("a.bin")).unwrap(), vec![3u8; 4096]);
-    assert_eq!(fs::read(out.join("b.bin")).unwrap(), b"neighbour after the touched file");
+    assert_eq!(
+        fs::read(out.join("b.bin")).unwrap(),
+        b"neighbour after the touched file"
+    );
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -163,9 +174,17 @@ fn idle_repack_leaves_archive_untouched() {
     assert_eq!(stats.recompressed, 0);
 
     let after = fs::metadata(&arch).unwrap();
-    assert_eq!(after.modified().unwrap(), before.modified().unwrap(), "idle repack rewrote the archive");
+    assert_eq!(
+        after.modified().unwrap(),
+        before.modified().unwrap(),
+        "idle repack rewrote the archive"
+    );
     #[cfg(unix)]
-    assert_eq!(after.ino(), inode_before, "idle repack replaced the archive file");
+    assert_eq!(
+        after.ino(),
+        inode_before,
+        "idle repack replaced the archive file"
+    );
     assert_eq!(fs::read(&arch).unwrap(), first);
     let _ = fs::remove_dir_all(&d);
 }
@@ -186,7 +205,10 @@ fn empty_directories_survive_the_roundtrip() {
 
     let out = d.join("restored");
     extract_all(&arch, &out, false).unwrap();
-    assert!(out.join("build/crate-hash/out").is_dir(), "build out dir lost");
+    assert!(
+        out.join("build/crate-hash/out").is_dir(),
+        "build out dir lost"
+    );
     assert!(out.join("empty").is_dir(), "empty dir lost");
     assert_eq!(fs::read(out.join("deps/lib.rlib")).unwrap(), b"artifact");
     let _ = fs::remove_dir_all(&d);
@@ -217,7 +239,11 @@ fn incremental_hash_matches_one_shot() {
         for chunk in data.chunks(size) {
             h.update(chunk);
         }
-        assert_eq!(h.finish(), hash64(data), "chunk size {size} changed the hash");
+        assert_eq!(
+            h.finish(),
+            hash64(data),
+            "chunk size {size} changed the hash"
+        );
     }
     // Length matters: a short file must not collide with a zero-padded one.
     assert_ne!(hash64(b"a"), hash64(b"a\0"));
@@ -295,14 +321,20 @@ fn drift_after_pack_reports_a_file_that_appeared_late() {
     pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
 
     assert!(
-        cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch).unwrap().is_empty(),
+        cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch)
+            .unwrap()
+            .is_empty(),
         "clean tree reported drift"
     );
 
     // A build writes a new artifact after the walk.
     write(&d, "late.bin", b"written during pack");
     let drifted = cargo_compact::archive::drift_after_pack(&d.join("tree"), &arch).unwrap();
-    assert_eq!(drifted, vec!["late.bin".to_string()], "late file not detected");
+    assert_eq!(
+        drifted,
+        vec!["late.bin".to_string()],
+        "late file not detected"
+    );
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -330,7 +362,10 @@ fn failed_pack_leaves_no_temp_archive() {
         let _ = fs::remove_dir_all(&d);
         return;
     }
-    assert!(!arch.with_extension("tmp").exists(), "temp archive left behind");
+    assert!(
+        !arch.with_extension("tmp").exists(),
+        "temp archive left behind"
+    );
     assert!(!arch.exists(), "a failed pack must not publish an archive");
     let _ = fs::remove_dir_all(&d);
 }

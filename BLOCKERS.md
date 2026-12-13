@@ -136,6 +136,40 @@ reduction in zstd's own work.
 `DEBUG=0` cuts the tree 45% and pack time 55%, but removes backtrace line
 numbers, so it is a user decision and not a default.
 
+## 6. Deletion cost is the rebuild, not the unlink — trash cannot help
+
+Asked whether a move to trash makes reclaiming the tree cheaper. Measured on
+ripgrep (`target/` = 375 MB, 1386 files, rustc 1.97), warm build after touching
+one file:
+
+| tree state | build | delta | freed | ms per MB |
+|---|---|---|---|---|
+| everything kept | 670 ms | - | - | - |
+| `incremental/` removed | 2496 ms | +1.8 s | 133 MB | 13.7 |
+| `deps/` removed | 5939 ms | +5.3 s | 198 MB | 26.6 |
+| whole `target/` removed | 9844 ms | +9.2 s | 375 MB | 24.5 |
+
+Deleting 1386 files / 375 MB costs **17-19 ms**. That is 0.2% of the 9.2 s
+regression; the other 99.8% is cargo finding nothing to reuse. A trash bin
+therefore reclaims no build time at all, and — because it only renames within
+one filesystem — reclaims no space either. Renaming the tree into a sibling
+trash directory measured 2 ms and left all 375 MB readable on disk.
+
+Windows has no better option: `IFileOperation` to the Recycle Bin leaves the
+bytes on disk too, and the Recycle Bin is size-capped per volume, so a 15 GB
+`target/` would not fit.
+
+No rustc or cargo flag avoids the delete. `cargo build` exposes only
+`--target-dir` (relocates the tree) and `--out-dir`. `rustc --out-dir` /
+`--emit` / `--save-temps` steer compiler output, not the artifact tree cargo
+reuses, and cargo validates real files with real mtimes.
+
+**The lever is scope, not mechanism.** `incremental/` is 35% of the tree and
+costs 13.7 ms/MB to drop; `deps/` is 53% of the tree and costs 26.6 ms/MB. A
+partial reclaim that removes only `incremental/` buys back 133 MB for 2.5 s,
+against 9.8 s for the whole tree. Full `--swap` stays correct but is the
+expensive end of the curve, and autostart must still never delete.
+
 ## Closed
 
 - **Failed pack stranded a full-size `target.tmp`.** Fixed with a `Drop` guard

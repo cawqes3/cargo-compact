@@ -1,15 +1,13 @@
 //! Packaging a directory into the container defined in [`crate::format`].
 
-
-
 use crate::format::{self, Entry};
 use crate::level::Level;
-use std::fs::{self, File};
 use std::collections::VecDeque;
+use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
-use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
 /// Outcome of a pack operation.
@@ -97,7 +95,8 @@ fn walk(root: &Path) -> Vec<Item> {
 /// archiving it would make every repack look dirty and defeat the no-change
 /// fast path. The lock is always live by the time walking starts.
 fn is_control_file(path: &Path) -> bool {
-    path.file_name().is_some_and(|n| n == crate::LOCK_FILE || n == crate::STAMP_FILE)
+    path.file_name()
+        .is_some_and(|n| n == crate::LOCK_FILE || n == crate::STAMP_FILE)
 }
 
 fn entry_meta(meta: &fs::Metadata) -> (u32, i64, u32) {
@@ -134,7 +133,9 @@ pub fn read_index(archive: &Path) -> io::Result<Vec<Entry>> {
     f.read_exact(&mut footer)?;
     let index_off = format::parse_footer(&footer)?;
     if index_off < format::HEADER_LEN as u64 || index_off > len - format::FOOTER_LEN as u64 {
-        return Err(io::Error::other("archive footer names an index outside the file"));
+        return Err(io::Error::other(
+            "archive footer names an index outside the file",
+        ));
     }
     f.seek(SeekFrom::Start(index_off))?;
     let index_len = (len - format::FOOTER_LEN as u64 - index_off) as usize;
@@ -177,7 +178,14 @@ pub fn pack_dir(
         let bytes = fs::metadata(prev).map(|m| m.len()).unwrap_or(0);
         let dirs = files.iter().filter(|i| i.kind == Kind::Dir).count() as u64;
         let n = files.len() as u64 - dirs;
-        return Ok(PackStats { files: n, dirs, reused: n, recompressed: 0, archive_bytes: bytes, unsupported: 0 });
+        return Ok(PackStats {
+            files: n,
+            dirs,
+            reused: n,
+            recompressed: 0,
+            archive_bytes: bytes,
+            unsupported: 0,
+        });
     }
 
     // Appending in place is what makes a one-file change cheap: a reused frame
@@ -188,11 +196,19 @@ pub fn pack_dir(
     // repeatedly grows the archive without bound — six rebuilds of one 4 MB
     // artifact produced a 24 MB archive. When dead bytes dominate, fall back to
     // a full rebuild, which copies only the live frames into a fresh file.
-    let mut appending = if old_file.is_some() { append_start(archive, previous) } else { None };
+    let mut appending = if old_file.is_some() {
+        append_start(archive, previous)
+    } else {
+        None
+    };
     if let Some(at) = appending {
         let dead = dead_bytes(archive, &old_entries);
-        // More than a quarter of the body is unreachable: rebuild instead.
-        if dead * 4 > at {
+        // Rebuild once an eighth of the body is unreachable. At a quarter, a
+        // tree rebuilt repeatedly grew 33 -> 43 -> 50 -> 60 MB in four cycles,
+        // because each cycle appended fresh frames for the changed files while
+        // the threshold left the superseded ones in place. Rebuilding costs one
+        // pass over the live frames; leaving 25% garbage costs every store.
+        if dead * 8 > at {
             appending = None;
         }
     }
@@ -200,7 +216,9 @@ pub fn pack_dir(
 
     let mut stats = PackStats::default();
     let mut entries = Vec::new();
-    let ctx = PackCtx { old_file: old_file.as_ref() };
+    let ctx = PackCtx {
+        old_file: old_file.as_ref(),
+    };
     // Deciding what to do with each file is cheap: a stat, a binary search, and
     // for the slow path a read. Only compression is expensive, so decisions are
     // made here serially and the resulting payloads are compressed in parallel.
@@ -227,9 +245,16 @@ pub fn pack_dir(
                     // zero. In append mode the frame never moves, so `at ==
                     // off`; a rebuild copies it, and the copy is what the index
                     // must name.
-                    let source = Entry { comp_off: off, comp_len: len, ..entry };
+                    let source = Entry {
+                        comp_off: off,
+                        comp_len: len,
+                        ..entry
+                    };
                     let at = sink.reuse(&source)?;
-                    entries.push(Entry { comp_off: at, ..source });
+                    entries.push(Entry {
+                        comp_off: at,
+                        ..source
+                    });
                 }
                 Plan::Fresh { entry, .. } => {
                     let outcome = frames.pop_front().ok_or_else(|| {
@@ -248,7 +273,10 @@ pub fn pack_dir(
                                 ..entry
                             };
                             let at = sink.reuse(&source)?;
-                            entries.push(Entry { comp_off: at, ..source });
+                            entries.push(Entry {
+                                comp_off: at,
+                                ..source
+                            });
                         }
                         Outcome::Fresh(payload) => {
                             let at = sink.fresh(&payload.frame)?;
@@ -409,7 +437,10 @@ impl<'a> Sink<'a> {
             // Take the path out of `tmp` first: once the rename succeeds the
             // staged file is the archive, and the Drop guard must not unlink
             // it. If the rename fails, the guard still cleans up.
-            let tmp = self.tmp.take().unwrap_or_else(|| archive.with_extension("tmp"));
+            let tmp = self
+                .tmp
+                .take()
+                .unwrap_or_else(|| archive.with_extension("tmp"));
             fs::rename(&tmp, archive)?;
         }
         Ok(())
@@ -430,7 +461,9 @@ fn append_start(archive: &Path, previous: Option<&Path>) -> Option<u64> {
 /// the end of the live frames and the index. Appending leaves old frames
 /// behind, so this is what a compaction would reclaim.
 fn dead_bytes(archive: &Path, old: &[Entry]) -> u64 {
-    let Ok(at) = index_offset(archive) else { return 0 };
+    let Ok(at) = index_offset(archive) else {
+        return 0;
+    };
     let live: u64 = old.iter().map(|e| e.comp_len).sum();
     at.saturating_sub(live)
 }
@@ -484,7 +517,8 @@ pub fn drift_after_pack(root: &Path, archive: &Path) -> io::Result<Vec<String>> 
 
 /// True when the tree on disk is exactly what the previous archive recorded:
 /// same path set, and every file with identical size and mtime.
-fn unchanged(files: &[Item], old: &[Entry]) -> bool {    if files.len() != old.len() {
+fn unchanged(files: &[Item], old: &[Entry]) -> bool {
+    if files.len() != old.len() {
         return false;
     }
     files.iter().all(|item| match item.kind {
@@ -494,11 +528,15 @@ fn unchanged(files: &[Item], old: &[Entry]) -> bool {    if files.len() != old.l
         Kind::Unsupported => false,
         Kind::Dir => old_entry(old, item.rel.as_str()).is_some_and(|prev| prev.is_dir()),
         Kind::File => {
-            let Some(prev) = old_entry(old, item.rel.as_str()) else { return false };
+            let Some(prev) = old_entry(old, item.rel.as_str()) else {
+                return false;
+            };
             if prev.is_dir() {
                 return false;
             }
-            let Ok(meta) = fs::metadata(&item.path) else { return false };
+            let Ok(meta) = fs::metadata(&item.path) else {
+                return false;
+            };
             let (_, sec, nsec) = entry_meta(&meta);
             prev.raw_len == meta.len() && prev.mtime_sec == sec && prev.mtime_nsec == nsec
         }
@@ -557,15 +595,19 @@ fn compress_many(plans: &[Plan], level: Level, threads: u32) -> io::Result<VecDe
     let results: Mutex<Vec<Option<Result<Outcome, String>>>> = Mutex::new(blank());
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let i = next.fetch_add(1, Ordering::Relaxed);
-                let Some((path, raw_len, prev)) = jobs.get(i) else { break };
-                let ticket = budget.acquire(*raw_len);
-                let outcome = compress_file(path, *prev, level)
-                    .map_err(|e| format!("{}: {e}", path.display()));
-                budget.release(ticket);
-                if let Ok(mut slots) = results.lock() {
-                    slots[i] = Some(outcome);
+            scope.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some((path, raw_len, prev)) = jobs.get(i) else {
+                        break;
+                    };
+                    let ticket = budget.acquire(*raw_len);
+                    let outcome = compress_file(path, *prev, level)
+                        .map_err(|e| format!("{}: {e}", path.display()));
+                    budget.release(ticket);
+                    if let Ok(mut slots) = results.lock() {
+                        slots[i] = Some(outcome);
+                    }
                 }
             });
         }
@@ -614,7 +656,11 @@ fn compress_file(path: &Path, prev: Option<&Entry>, level: Level) -> io::Result<
         return Ok(Outcome::Reuse(old.clone()));
     }
     let frame = compress_frame(&raw, level)?;
-    Ok(Outcome::Fresh(Payload { frame, raw_len, hash }))
+    Ok(Outcome::Fresh(Payload {
+        frame,
+        raw_len,
+        hash,
+    }))
 }
 
 fn compress_frame(raw: &[u8], level: Level) -> io::Result<Vec<u8>> {
@@ -637,7 +683,10 @@ struct InFlight {
 
 impl InFlight {
     fn new(bytes: u64) -> Self {
-        InFlight { free: Mutex::new(bytes), ready: Condvar::new() }
+        InFlight {
+            free: Mutex::new(bytes),
+            ready: Condvar::new(),
+        }
     }
 
     /// Block until `want` bytes are available, then take them. Returns the
@@ -700,11 +749,19 @@ fn batch_sizes(plans: &[Plan]) -> Vec<usize> {
 enum Plan {
     Skip,
     Dir(Entry),
-    Reused { entry: Entry, off: u64, len: u64 },
+    Reused {
+        entry: Entry,
+        off: u64,
+        len: u64,
+    },
     /// `prev` travels with the job so the worker can still reuse the old frame
     /// when the bytes turn out to be identical — the check needs the content,
     /// which only the worker has.
-    Fresh { entry: Entry, path: PathBuf, prev: Option<Entry> },
+    Fresh {
+        entry: Entry,
+        path: PathBuf,
+        prev: Option<Entry>,
+    },
 }
 
 /// Inspect one item and decide how its bytes will reach the archive.
@@ -742,7 +799,11 @@ fn plan_item(
                 }
                 Frame::Fresh { entry } => {
                     stats.recompressed += 1;
-                    Ok(Plan::Fresh { entry, path: item.path, prev: prev.cloned() })
+                    Ok(Plan::Fresh {
+                        entry,
+                        path: item.path,
+                        prev: prev.cloned(),
+                    })
                 }
             }
         }
@@ -767,9 +828,15 @@ struct PackCtx<'a> {
 /// Which way a single file's frame was produced, and where its bytes now live:
 /// still in the previous archive at `off`, or freshly compressed in memory.
 enum Frame {
-    Reused { entry: Entry, off: u64, len: u64 },
+    Reused {
+        entry: Entry,
+        off: u64,
+        len: u64,
+    },
     /// No bytes are retained: a worker reads the file when it gets to it.
-    Fresh { entry: Entry },
+    Fresh {
+        entry: Entry,
+    },
 }
 
 /// Largest single read into memory when copying a run of frames.
@@ -826,11 +893,14 @@ fn pack_one(
     // Fast path: identical size and mtime means the file was not touched, so
     // its frame is reused without reading a byte. This is what makes a repack
     // cost time proportional to changes rather than to tree size.
-    let untouched = prev.filter(|old| {
-        old.raw_len == meta.len() && old.mtime_sec == sec && old.mtime_nsec == nsec
-    });
+    let untouched = prev
+        .filter(|old| old.raw_len == meta.len() && old.mtime_sec == sec && old.mtime_nsec == nsec);
     if let (Some(old), Some(_src)) = (untouched, ctx.old_file) {
-        let frame = Frame::Reused { entry: old.clone(), off: old.comp_off, len: old.comp_len };
+        let frame = Frame::Reused {
+            entry: old.clone(),
+            off: old.comp_off,
+            len: old.comp_len,
+        };
         return Ok(frame);
     }
 

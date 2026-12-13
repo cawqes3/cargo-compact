@@ -3,9 +3,15 @@ use std::fs;
 
 #[test]
 fn stems_strip_hashes_and_lib_prefix() {
-    assert_eq!(artifact_stem("libserde-1a2b3c4d5e6f7a8b.rlib"), Some("serde"));
+    assert_eq!(
+        artifact_stem("libserde-1a2b3c4d5e6f7a8b.rlib"),
+        Some("serde")
+    );
     assert_eq!(artifact_stem("serde-1a2b3c4d5e6f7a8b.rmeta"), Some("serde"));
-    assert_eq!(artifact_stem("my_crate-0123456789abcdef.d"), Some("my_crate"));
+    assert_eq!(
+        artifact_stem("my_crate-0123456789abcdef.d"),
+        Some("my_crate")
+    );
     assert_eq!(artifact_stem("libfoo-0123456789abcdef.so"), Some("foo"));
     assert_eq!(artifact_stem("foo.o"), None);
     assert_eq!(artifact_stem("build_script_build-0123456789abcdef"), None);
@@ -72,7 +78,11 @@ fn sweep_keeps_hyphenated_crates() {
     let root = std::env::temp_dir().join(format!("cc-hyphen-{}", std::process::id()));
     let deps = root.join("debug/deps");
     fs::create_dir_all(&deps).unwrap();
-    fs::write(root.join("Cargo.lock"), "[[package]]\nname = \"unicode-ident\"\n").unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "[[package]]\nname = \"unicode-ident\"\n",
+    )
+    .unwrap();
     fs::write(deps.join("libunicode_ident-0123456789abcdef.rlib"), b"live").unwrap();
 
     let rep = sweep(&root, "dev", false);

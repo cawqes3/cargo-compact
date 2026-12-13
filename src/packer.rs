@@ -15,10 +15,89 @@ pub const ARCHIVE_DIR: &str = ".cargo-compact";
 /// Name of the whole-tree archive inside [`ARCHIVE_DIR`].
 pub const ARCHIVE_NAME: &str = "target.ccar";
 
+/// Name of the sidecar recording which rustc produced the archive.
+const TOOLCHAIN_FILE: &str = "target.toolchain";
+
 /// Where the archive for `target_dir` lives.
 pub fn archive_path(target_dir: &Path) -> PathBuf {
     let project = target_dir.parent().unwrap_or(target_dir);
     project.join(ARCHIVE_DIR).join(ARCHIVE_NAME)
+}
+
+/// Sidecar next to the archive: `<archive dir>/target.toolchain`.
+fn toolchain_path(target_dir: &Path) -> PathBuf {
+    let project = target_dir.parent().unwrap_or(target_dir);
+    project.join(ARCHIVE_DIR).join(TOOLCHAIN_FILE)
+}
+
+/// The rustc that built the tree, as cargo itself recorded it.
+///
+/// `target/.rustc_info.json` is written by cargo and contains the full
+/// `rustc -vV` output it probed. Reading it means the pack never has to guess
+/// which toolchain a `+1.97 build` or a `rust-toolchain.toml` selected: cargo
+/// already decided, and this is the decision.
+pub fn packed_toolchain(target_dir: &Path) -> Option<String> {
+    let text = fs::read_to_string(target_dir.join(".rustc_info.json")).ok()?;
+    // The file embeds rustc's stdout as a JSON string with escaped newlines.
+    // Pull the `release: X` line out without a JSON parser: the only `release:`
+    // occurrence is inside that output.
+    let i = text.find("release: ")?;
+    let tail = &text[i + "release: ".len()..];
+    let end = tail
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(tail.len());
+    let id = tail[..end].trim();
+    (!id.is_empty()).then(|| id.to_string())
+}
+
+/// The version string of a specific rustup toolchain, or `None` if it cannot
+/// be resolved. `toolchain` is the `+foo` name, e.g. `1.97` or `stable`.
+pub fn toolchain_version(toolchain: &str) -> Option<String> {
+    let out = std::process::Command::new("rustc")
+        .arg(format!("+{toolchain}"))
+        .arg("-vV")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    text.lines()
+        .find(|l| l.starts_with("release:"))
+        .map(|l| l.trim_start_matches("release:").trim().to_string())
+}
+
+/// Does the archive belong to the toolchain the current invocation will use?
+///
+/// Fails open on any uncertainty. A wrong "no" turns every build cold and looks
+/// exactly like the tool being broken; a wrong "yes" produces a loud `E0514`
+/// that `cargo clean` recovers from. The asymmetry says restore when in doubt.
+///
+/// `requested` is the `+toolchain` the caller passed, if any.
+pub fn toolchain_matches(target_dir: &Path, requested: Option<&str>) -> bool {
+    let Ok(stored) = fs::read_to_string(toolchain_path(target_dir)) else {
+        return true;
+    };
+    let stored = stored.trim().to_string();
+    if stored.is_empty() {
+        return true;
+    }
+    let Some(now) = requested.and_then(toolchain_version) else {
+        return true;
+    };
+    now == stored
+}
+
+/// Record the toolchain that just built this tree.
+fn write_toolchain(target_dir: &Path, id: &str) {
+    if id.is_empty() {
+        return;
+    }
+    let path = toolchain_path(target_dir);
+    if let Some(dir) = path.parent() {
+        let _ = fs::create_dir_all(dir);
+    }
+    if let Err(e) = fs::write(&path, id) {
+        eprintln!("cargo-compact: could not record toolchain: {e}");
+    }
 }
 
 fn remove_if_present(path: &Path) {
@@ -34,7 +113,10 @@ fn remove_if_present(path: &Path) {
 pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Result<PackStats> {
     let target_dir = &crate::paths::absolute(target_dir)?;
     if !target_dir.is_dir() {
-        return Err(io::Error::new(io::ErrorKind::NotFound, "target dir missing"));
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "target dir missing",
+        ));
     }
     let out = archive_path(target_dir);
     if let Some(dir) = out.parent() {
@@ -57,6 +139,13 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         }
         remove_if_present(&out);
         return Err(io::Error::other("empty archive; refusing to delete target"));
+    }
+    // Record which rustc produced these artifacts so a restore under a
+    // different toolchain is skipped instead of breaking the build with E0514.
+    // Read from cargo's own `.rustc_info.json`: the pack has no idea which
+    // toolchain a `+1.97` or `rust-toolchain.toml` selected, and cargo does.
+    if let Some(id) = packed_toolchain(target_dir) {
+        write_toolchain(target_dir, &id);
     }
     // The format stores regular files and directories. A symlink or special
     // file is not representable, so the archive is provably incomplete and the
@@ -90,8 +179,11 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         // The pack lock is advisory and cargo never takes it, so a build can
         // still be writing into the tree. Anything that appeared or changed
         // after the walk is not in the archive and must not be deleted.
-        let drifted = archive::drift_after_pack(target_dir, &out)
-            .map_err(|e| io::Error::other(format!("cannot verify archive coverage ({e}); target/ kept")))?;
+        let drifted = archive::drift_after_pack(target_dir, &out).map_err(|e| {
+            io::Error::other(format!(
+                "cannot verify archive coverage ({e}); target/ kept"
+            ))
+        })?;
         if !drifted.is_empty() {
             let sample: Vec<&str> = drifted.iter().take(5).map(|s| s.as_str()).collect();
             return Err(io::Error::other(format!(

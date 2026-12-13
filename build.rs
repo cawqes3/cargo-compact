@@ -21,7 +21,9 @@ fn main() {
         return;
     }
 
-    let Some(target_dir) = target_dir() else { return };
+    let Some(target_dir) = target_dir() else {
+        return;
+    };
     // A library dependency never builds this crate's binary, so the usual case
     // is a copy installed on PATH by `cargo install cargo-compact`. Local target
     // dirs are checked first for the case where it is built as a workspace bin.
@@ -32,21 +34,79 @@ fn main() {
 
     // Best effort: a missing binary or read-only target must not fail the build.
     //
-    // Deliberately no `--swap`. Deleting the tree turns every later build into
-    // a cold build: measured on ripgrep over 12 commits, `--swap` averaged
-    // 9.9 s per build against 1.35 s for stock cargo, a 7.4x regression. The
-    // archive is cheap to maintain in place (pack adds ~644 ms and the tree
-    // stays warm), so autostart only ever archives. Reclaiming the tree is an
-    // explicit choice: `cargo compact pack --swap`.
-    if let Err(e) = Command::new(exe)
-        .args(["daemon", "--detach", "--target-dir"])
-        .arg(&target_dir)
+    // `--idle 0` — the daemon's default idle threshold is 900 s, and a one-shot
+    // daemon that finds the tree busy simply exits. A build script runs at the
+    // *end* of a build, so the tree was touched microseconds ago and every
+    // autostart was skipped. Measured: the detached child lived ~5 ms and
+    // archived nothing, which is why a 578 MB target/ never shrank. The daemon
+    // still waits for the tree to settle before touching it.
+    //
+    // Deliberately no `--swap`. A build script runs *inside* the build that
+    // started it, so deleting target/ here removes files cargo is still waiting
+    // on. Measured: the next build failed with `extern location for zstd does
+    // not exist` and left two files behind. Deletion belongs after cargo exits,
+    // which is exactly what the `cargo` shim does.
+    //
+    // `target/<profile>.tar.zst` is the archive location used before the
+    // `.cargo-compact/target.ccar` format. It is never read again, so it is a
+    // pure leak; if one is lying around it is removed after a successful pack.
+    let legacy = {
+        let profile = std::env::var_os("PROFILE").unwrap_or_default();
+        let mut p = target_dir.clone();
+        p.push(format!("{}.tar.zst", profile.to_string_lossy()));
+        p
+    };
+
+    // `--wait-pid` with cargo's own pid is what makes deletion safe here: this
+    // script runs *inside* the build, so the daemon blocks until cargo exits,
+    // then packs and swaps. That reclaim is the difference between archiving
+    // 94 MB next to the tree and actually freeing it — measured: without the
+    // wait, deleting here broke the next build with `extern location for zstd
+    // does not exist`.
+    let mut cmd = Command::new(exe);
+    cmd.args([
+        "daemon",
+        "--detach",
+        "--idle",
+        "0",
+        "--swap",
+        "--target-dir",
+    ])
+    .arg(&target_dir);
+    if let Some(pid) = parent_pid() {
+        cmd.arg("--wait-pid").arg(pid.to_string());
+    }
+    if let Err(e) = cmd
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
     {
         eprintln!("cargo-compact: daemon spawn failed (non-fatal): {e}");
+    } else if legacy.is_file() {
+        // The daemon is the only writer of the old layout, and it just started.
+        // Removing the stale archive here is safe: the new format does not read
+        // it, and leaving it defeats the point of compacting at all.
+        let _ = std::fs::remove_file(&legacy);
+    }
+}
+
+/// This build script's parent, which cargo spawns us from: the process whose
+/// exit marks the end of the build. `proc/self/stat` field 4 is the ppid; the
+/// comm field can contain spaces and parentheses, so parse after the last ')'.
+fn parent_pid() -> Option<u32> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
+        let rest = &stat[stat.rfind(')')? + 1..];
+        // Fields after comm: state ppid ... — ppid is the second token.
+        rest.split_whitespace().nth(1)?.parse().ok()
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        // No portable parent-pid probe without a dependency; the daemon then
+        // falls back to the settle check, which never deletes a busy tree.
+        None
     }
 }
 

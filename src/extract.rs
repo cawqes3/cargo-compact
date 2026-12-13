@@ -80,11 +80,15 @@ fn restore_mtime(dest: &Path, entry: &Entry) -> io::Result<()> {
 /// A file on disk already matches the archive entry: same size and same
 /// content hash. Reading beats decompressing, so this is still the cheap path.
 fn already_current(dest: &Path, e: &Entry) -> bool {
-    let Ok(meta) = fs::metadata(dest) else { return false };
+    let Ok(meta) = fs::metadata(dest) else {
+        return false;
+    };
     if meta.len() != e.raw_len {
         return false;
     }
-    let Ok(mut f) = File::open(dest) else { return false };
+    let Ok(mut f) = File::open(dest) else {
+        return false;
+    };
     let mut buf = Vec::with_capacity(e.raw_len as usize);
     if f.read_to_end(&mut buf).is_err() {
         return false;

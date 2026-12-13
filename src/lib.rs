@@ -6,10 +6,10 @@
 //! Cargo config file) are line-oriented and tiny.
 
 pub mod archive;
-pub mod extract;
-pub mod format;
 mod artifact;
 pub mod cargo_config;
+pub mod extract;
+pub mod format;
 mod level;
 mod lockfile;
 mod packer;
@@ -19,8 +19,8 @@ mod sweep;
 pub use artifact::artifact_stem;
 pub use extract::{extract_all, extract_file};
 pub use level::Level;
-pub use lockfile::{acquire_lock, Lock};
-pub use packer::{archive_path, pack, unpack, ARCHIVE_DIR, ARCHIVE_NAME};
+pub use lockfile::{Lock, acquire_lock};
+pub use packer::{ARCHIVE_DIR, ARCHIVE_NAME, archive_path, pack, toolchain_matches, unpack};
 pub use paths::{default_threads, find_target_dir, idle_for, profile_dir};
 pub use sweep::{lock_names, normalize_crate_name, sweep};
 
@@ -55,7 +55,9 @@ impl Report {
             self.removed_files,
             self.removed_bytes,
             self.kept_files,
-            self.packed_bytes.map(|b| b.to_string()).unwrap_or_else(|| "null".into()),
+            self.packed_bytes
+                .map(|b| b.to_string())
+                .unwrap_or_else(|| "null".into()),
             skipped
         )
     }

@@ -4,7 +4,7 @@
 mod cli;
 
 use cargo_compact::find_target_dir;
-use cli::args::{parse, Parsed};
+use cli::args::{Parsed, parse};
 use std::process::ExitCode;
 
 const HELP: &str = "\
@@ -37,6 +37,29 @@ FLAGS:
 ";
 
 fn main() -> ExitCode {
+    // Two ways to be the shim, so restoring is automatic either way:
+    //   1. invoked as `cargo` (a symlink to this binary on PATH) — every cargo
+    //      command routes through us with cargo's own argv;
+    //   2. invoked as `cargo-compact run ...` — the explicit form.
+    // In both cases argv belongs to cargo, so it never reaches the flag parser.
+    let raw: Vec<String> = std::env::args().collect();
+    let as_cargo = std::env::args_os().next().is_some_and(|a| {
+        std::path::Path::new(&a)
+            .file_stem()
+            .is_some_and(|s| s == "cargo" || s == "cargo.exe")
+    });
+    let first = raw.get(1).map(String::as_str);
+    let second = raw.get(2).map(String::as_str);
+    let skip = match (first, second) {
+        _ if as_cargo => 1,
+        (Some("run"), _) => 2,
+        (Some("compact"), Some("run")) => 3,
+        _ => 0,
+    };
+    if skip > 0 {
+        return cli::commands::shim(raw.into_iter().skip(skip));
+    }
+
     let (args, flags) = match parse(std::env::args()) {
         Ok(Parsed::Run { args, flags }) => (args, flags),
         Ok(Parsed::Help) => {
@@ -53,7 +76,11 @@ fn main() -> ExitCode {
         print!("{HELP}");
         return ExitCode::SUCCESS;
     }
-    let target_dir = match args.target_dir.clone().or_else(|| find_target_dir(&std::env::current_dir().unwrap_or_default())) {
+    let target_dir = match args
+        .target_dir
+        .clone()
+        .or_else(|| find_target_dir(&std::env::current_dir().unwrap_or_default()))
+    {
         Some(d) => d,
         None => {
             eprintln!("cargo-compact: no target dir (not in a cargo project?)");
@@ -62,7 +89,10 @@ fn main() -> ExitCode {
     };
     // `unpack` exists precisely to recreate a missing target dir, so it is exempt.
     if !target_dir.is_dir() && args.cmd != "unpack" {
-        eprintln!("cargo-compact: target dir does not exist: {}", target_dir.display());
+        eprintln!(
+            "cargo-compact: target dir does not exist: {}",
+            target_dir.display()
+        );
         return ExitCode::from(2);
     }
     let profile = args.profile.clone().unwrap_or_else(|| "dev".into());

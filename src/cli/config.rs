@@ -47,7 +47,10 @@ pub fn config_cmd(t: &Path, f: &Flags) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     if f.json() {
-        println!("{{\"config\":\"{}\"}}", cfg.display().to_string().replace('"', "\\\""));
+        println!(
+            "{{\"config\":\"{}\"}}",
+            cfg.display().to_string().replace('"', "\\\"")
+        );
         return ExitCode::SUCCESS;
     }
     let debug = match ask_debug_level() {
@@ -64,4 +67,3 @@ pub fn config_cmd(t: &Path, f: &Flags) -> ExitCode {
         Err(e) => fail(e),
     }
 }
-

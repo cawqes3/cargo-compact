@@ -1,8 +1,8 @@
 //! Reading Cargo.lock and sweeping orphaned artifacts.
 
+use crate::Report;
 use crate::artifact::artifact_stem;
 use crate::paths::profile_dir;
-use crate::Report;
 use std::collections::HashSet;
 use std::fs;
 use std::io;
@@ -38,7 +38,10 @@ fn live_crates(target_dir: &Path) -> Option<HashSet<String>> {
     {
         return Some(s);
     }
-    let parent = target_dir.parent().unwrap_or(Path::new(".")).join("Cargo.lock");
+    let parent = target_dir
+        .parent()
+        .unwrap_or(Path::new("."))
+        .join("Cargo.lock");
     lock_names(&parent).ok()
 }
 

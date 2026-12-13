@@ -120,9 +120,16 @@ fn unpack_cmd(t: &Path, _profile: &str, f: &Flags) -> ExitCode {
         return ExitCode::SUCCESS;
     }
     match unpack(t) {
-        Ok(bytes) => {
+        // `unpack` returns the number of files written, not a byte count.
+        // Formatting it as MiB reported "0.0 MiB" after a full restore and made
+        // a successful unpack look like it did nothing.
+        Ok(files) => {
             if !f.quiet() && !f.json() {
-                println!("unpacked {} -> {} ({:.1} MiB)", archive.display(), t.display(), bytes as f64 / MIB);
+                println!(
+                    "unpacked {} -> {} ({files} files)",
+                    archive.display(),
+                    t.display()
+                );
             }
             ExitCode::SUCCESS
         }
@@ -138,8 +145,13 @@ fn doctor_cmd(t: &Path, profile: &str, f: &Flags) -> ExitCode {
     // are "is there an archive" and "how big is it", not "is tar installed".
     // Only a regular file counts: a directory at that path is not an archive
     // the packer will ever read, so reporting its size would be a lie.
-    let stored = std::fs::metadata(&archive).ok().filter(|m| m.is_file()).map(|m| m.len());
-    let stored_json = stored.map(|b| b.to_string()).unwrap_or_else(|| "null".into());
+    let stored = std::fs::metadata(&archive)
+        .ok()
+        .filter(|m| m.is_file())
+        .map(|m| m.len());
+    let stored_json = stored
+        .map(|b| b.to_string())
+        .unwrap_or_else(|| "null".into());
     if f.json() {
         println!(
             "{{\"target_dir\":\"{}\",\"profile\":\"{}\",\"deps_files\":{},\"archive\":\"{}\",\"archive_bytes\":{},\"threads\":{}}}",
@@ -155,7 +167,11 @@ fn doctor_cmd(t: &Path, profile: &str, f: &Flags) -> ExitCode {
         println!("profile    : {profile}");
         println!("deps files : {n}");
         match stored {
-            Some(b) => println!("archive    : {} ({:.1} MiB)", archive.display(), b as f64 / MIB),
+            Some(b) => println!(
+                "archive    : {} ({:.1} MiB)",
+                archive.display(),
+                b as f64 / MIB
+            ),
             None => println!("archive    : none yet at {}", archive.display()),
         }
         println!("pack threads: {}", default_threads());
@@ -180,14 +196,34 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     };
     if !f.quiet() {
         let mode = if f.watch() { "watch" } else { "one-shot" };
-        eprintln!("cargo-compact: daemon on {} (idle {}s, {mode} mode)", t.display(), idle.as_secs());
+        eprintln!(
+            "cargo-compact: daemon on {} (idle {}s, {mode} mode)",
+            t.display(),
+            idle.as_secs()
+        );
+    }
+    // The build that spawned us is still running. Waiting for it to exit is
+    // what makes plain `cargo build` able to reclaim safely: deleting while the
+    // parent links removes artifacts it is still waiting on (measured as
+    // `extern location for zstd does not exist`).
+    if let Some(pid) = a.wait_pid
+        && !wait_for_exit(pid)
+    {
+        if !f.quiet() {
+            eprintln!("cargo-compact: build {pid} did not finish; leaving the tree alone");
+        }
+        return ExitCode::SUCCESS;
     }
     if !wait_idle(t, profile, idle, f) {
         return ExitCode::SUCCESS;
     }
     let rep = sweep(t, profile, false);
     if rep.removed_files > 0 && !f.quiet() {
-        eprintln!("cargo-compact: swept {} files ({:.1} MiB)", rep.removed_files, rep.removed_bytes as f64 / MIB);
+        eprintln!(
+            "cargo-compact: swept {} files ({:.1} MiB)",
+            rep.removed_files,
+            rep.removed_bytes as f64 / MIB
+        );
     }
     // Compression is in-process, so no external tools are needed. Repacking is
     // allowed on an existing archive: that is the incremental path, and gating
@@ -205,19 +241,73 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Return true once the tree is idle, false if one-shot and it is busy.
-fn wait_idle(t: &Path, profile: &str, idle: std::time::Duration, f: &Flags) -> bool {
+/// Block until `pid` is gone. Returns false if it outlives the wait budget.
+///
+/// `kill(pid, 0)` is the only portable-enough existence probe without pulling
+/// in a process crate: signal 0 performs the permission and existence checks
+/// and delivers nothing. ESRCH means gone, EPERM means alive but not ours.
+#[cfg(unix)]
+fn wait_for_exit(pid: u32) -> bool {
+    let deadline = std::time::Instant::now() + WAIT_BUDGET;
     loop {
-        if idle_for(t, profile, idle) {
+        // SAFETY: signal 0 is a pure existence probe; it has no side effects.
+        let alive = unsafe { libc_kill(pid as i32, 0) } == 0;
+        if !alive {
             return true;
         }
-        if !f.watch() {
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    /// `kill(2)`. Declared here rather than adding a dependency for one call.
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(not(unix))]
+fn wait_for_exit(_pid: u32) -> bool {
+    // Without a cheap existence probe, do not wait: the settle check still
+    // prevents acting on a busy tree.
+    true
+}
+
+/// How long to wait for the spawning build to finish before giving up. A build
+/// that outlives this is left alone; the next build reclaims.
+const WAIT_BUDGET: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// How long a one-shot daemon waits for the tree to settle before giving up.
+/// A build script runs at the very end of a build, so the tree is guaranteed to
+/// look busy at spawn time; without a settle window every autostart aborts.
+const SETTLE: std::time::Duration = std::time::Duration::from_secs(30);
+const POLL: std::time::Duration = std::time::Duration::from_millis(200);
+
+/// Return true once the tree is idle, false if one-shot and it never settles.
+///
+/// `idle` is the quiet period required after the last write. `idle = 0` means
+/// "as soon as it is genuinely quiet", which still requires observing the same
+/// mtime twice in a row: a build can be between two writes right now.
+fn wait_idle(t: &Path, profile: &str, idle: std::time::Duration, f: &Flags) -> bool {
+    let deadline = std::time::Instant::now() + if f.watch() { SETTLE * 40 } else { SETTLE };
+    let quiet_for = idle.max(POLL * 2);
+    loop {
+        if idle_for(t, profile, quiet_for) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
             if !f.quiet() {
-                eprintln!("cargo-compact: tree busy, skipping (not idle for {}s)", idle.as_secs());
+                eprintln!(
+                    "cargo-compact: tree still busy after {}s, skipping",
+                    SETTLE.as_secs()
+                );
             }
             return false;
         }
-        std::thread::sleep(std::time::Duration::from_secs(idle.as_secs().max(5) / 2));
+        std::thread::sleep(POLL);
     }
 }
 
@@ -241,6 +331,10 @@ fn detach(t: &Path, profile: &str, a: &Args, idle: std::time::Duration, f: &Flag
     }
     if let Some(level) = a.level {
         cmd.arg("--level").arg(level.get().to_string());
+    }
+    // The child is the one that waits and deletes, so it needs the pid too.
+    if let Some(pid) = a.wait_pid {
+        cmd.arg("--wait-pid").arg(pid.to_string());
     }
     if f.watch() {
         cmd.arg("--watch");
@@ -270,10 +364,258 @@ fn detach(t: &Path, profile: &str, a: &Args, idle: std::time::Duration, f: &Flag
 }
 
 fn escape_path(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "\\\\").replace('"', "\\\"")
+    p.to_string_lossy()
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
 }
 
 fn fail(e: std::io::Error) -> ExitCode {
     eprintln!("cargo-compact: {e}");
     ExitCode::from(1)
+}
+
+// ---------------------------------------------------------------------------
+// `run`: the cargo shim that makes deletion survivable.
+//
+// Deleting `target/` after a build is only acceptable if the next build gets it
+// back without anyone typing anything. Restoring has to happen *before* cargo
+// starts: cargo decides what is stale when it plans the graph, so a build
+// script that restores mid-build is already too late to be reused (measured:
+// 3 rustc invocations with and without a restore inside build.rs).
+//
+// The shim does the minimum: find the archive, put back what is missing, exec
+// the real cargo. Restore is skipped entirely when the tree is already complete,
+// so the common warm path costs one directory walk.
+// ---------------------------------------------------------------------------
+
+/// Env var naming the real cargo, set by the shim for its child processes so a
+/// shim on PATH cannot recurse into itself.
+const REAL_CARGO: &str = "CARGO_COMPACT_REAL_CARGO";
+
+pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
+    let rest: Vec<String> = rest.collect();
+    let cargo = match real_cargo() {
+        Ok(c) => c,
+        Err(e) => return fail(e),
+    };
+    // The subcommand is not necessarily first: `cargo +1.97 build` puts the
+    // toolchain override in argv[0], and `cargo --verbose build` puts a global
+    // flag there. Skip both, otherwise every `+toolchain` build silently
+    // skipped the restore.
+    let sub = rest
+        .iter()
+        .map(String::as_str)
+        .find(|a| !a.starts_with('+') && !a.starts_with('-'))
+        .unwrap_or("");
+    if !matches!(
+        sub,
+        "" | "b" | "build" | "c" | "check" | "r" | "run" | "t" | "test" | "bench" | "d" | "doc"
+    ) {
+        // Not a build-shaped command: `cargo install`, `cargo publish`, etc.
+        // Restoring for these would be surprising and pointless.
+        return exec(&cargo, &rest);
+    }
+    // A `+toolchain` override selects a different rustc, and artifacts from
+    // another rustc cannot be linked (E0514). The name comes from argv, so it
+    // is validated before being passed to rustup.
+    let requested = rest
+        .iter()
+        .take_while(|a| !a.starts_with('-'))
+        .find_map(|a| a.strip_prefix('+'))
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
+        });
+    if let Some(t) = target_dir_for(&rest) {
+        restore_if_needed(&t, requested);
+    }
+    exec(&cargo, &rest)
+}
+
+/// Resolve the real cargo. When this binary *is* the shim (invoked as `cargo`),
+/// the wrapper that started us recorded the real one in the environment.
+fn real_cargo() -> std::io::Result<std::path::PathBuf> {
+    if let Some(real) = std::env::var_os(REAL_CARGO) {
+        return Ok(std::path::PathBuf::from(real));
+    }
+    // Fall back to the first `cargo` on PATH that is not this executable.
+    //
+    // Identity cannot be a path comparison: when we are reached through a
+    // `cargo` symlink, `current_exe()` resolves to the real binary while the
+    // PATH entry is the symlink, so the same process has two names. Comparing
+    // the inode catches that and prevents exec'ing ourselves forever.
+    let me = std::env::current_exe().ok();
+    let me_id = me.as_deref().and_then(same_file_id);
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            for name in ["cargo", "cargo.exe"] {
+                let cand = dir.join(name);
+                if !cand.is_file() {
+                    continue;
+                }
+                // Symlinks are followed, which is the case that matters: the
+                // PATH entry may be a link to us.
+                let same = match (me_id, same_file_id(&cand)) {
+                    (Some(a), Some(b)) => a == b,
+                    // Cannot prove identity by inode: fall back to path equality.
+                    _ => me.as_deref() == Some(cand.as_path()),
+                };
+                if !same {
+                    return Ok(cand);
+                }
+            }
+        }
+    }
+    Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no cargo on PATH",
+    ))
+}
+
+/// A filesystem identity for `p`, following symlinks. `None` when the metadata
+/// cannot be read, which callers treat as "cannot prove it is us".
+fn same_file_id(p: &Path) -> Option<(u64, u64)> {
+    let m = std::fs::metadata(p).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((m.dev(), m.ino()))
+    }
+    #[cfg(not(unix))]
+    {
+        // No portable device/inode pair: fall back to size plus mtime, which is
+        // enough to distinguish the cargo toolchain from this binary.
+        use std::time::UNIX_EPOCH;
+        let t = m
+            .modified()
+            .ok()?
+            .duration_since(UNIX_EPOCH)
+            .ok()?
+            .as_nanos() as u64;
+        Some((m.len(), t))
+    }
+}
+
+/// The target dir this invocation will use, or `None` when it cannot be known
+/// without running cargo. Only the explicit flag and the env var are trusted;
+/// guessing the manifest directory is cargo's job and getting it wrong would
+/// restore into the wrong tree.
+fn target_dir_for(rest: &[String]) -> Option<std::path::PathBuf> {
+    let mut it = rest.iter();
+    while let Some(a) = it.next() {
+        if a == "--target-dir" {
+            return it.next().map(std::path::PathBuf::from);
+        }
+        if let Some(v) = a.strip_prefix("--target-dir=") {
+            return Some(std::path::PathBuf::from(v));
+        }
+    }
+    if let Some(v) = std::env::var_os("CARGO_TARGET_DIR") {
+        return Some(std::path::PathBuf::from(v));
+    }
+    // No explicit choice: use the nearest manifest, exactly as cargo would.
+    let cwd = std::env::current_dir().ok()?;
+    let mut cur = Some(cwd.as_path());
+    while let Some(d) = cur {
+        if d.join("Cargo.toml").is_file() {
+            return Some(d.join("target"));
+        }
+        cur = d.parent();
+    }
+    None
+}
+
+/// Restore `target/` from its archive if the tree is missing or incomplete.
+/// Never fails the build: any problem is reported and cargo runs anyway.
+///
+/// `CARGO_COMPACT_DISABLE` turns autostart off and *not* restore: they are the
+/// two halves of one loop, and disabling the half that saves you from a cold
+/// build while the other half keeps deleting the tree would be a trap.
+/// `CARGO_COMPACT_NO_RESTORE` exists to turn restore off on its own.
+fn restore_if_needed(t: &Path, requested: Option<&str>) {
+    if std::env::var_os("CARGO_COMPACT_NO_RESTORE").is_some() {
+        return;
+    }
+    let archive = archive_path(t);
+    if !archive.is_file() {
+        return;
+    }
+    // Cargo embeds the compiler version in every artifact and refuses to link
+    // output from another one (E0514), so a tree built by a different rustc
+    // must not be restored. Skipping is safe: cargo simply builds cold.
+    if !cargo_compact::toolchain_matches(t, requested) {
+        eprintln!("cargo-compact: archive built by a different rustc; not restoring (cold build)");
+        return;
+    }
+    let t0 = std::time::Instant::now();
+    match unpack(t) {
+        Ok(files) => {
+            if files > 0 && std::env::var_os("CARGO_COMPACT_NOISY").is_some() {
+                eprintln!(
+                    "cargo-compact: restored {} files in {:.0} ms",
+                    files,
+                    t0.elapsed().as_secs_f64() * 1000.0
+                );
+            }
+        }
+        Err(e) => eprintln!("cargo-compact: restore skipped ({e})"),
+    }
+}
+
+/// Run `cargo`, wait for it, then start the pack+swap that reclaims the tree.
+///
+/// Waiting (rather than `exec`) costs one extra process and buys the only safe
+/// point to reclaim: cargo has exited, so nothing under `target/` is still open
+/// or still needed. Deleting from a build script runs *inside* the build and
+/// removes artifacts cargo waits on — measured as `extern location for zstd
+/// does not exist` on the very next build.
+///
+/// Cargo's exit status is propagated unchanged. The pack is detached so the
+/// reclaim never delays the shell prompt, and it is skipped when cargo failed
+/// so a broken build is not immortalised into the archive.
+fn exec(cargo: &Path, rest: &[String]) -> ExitCode {
+    let mut cmd = Command::new(cargo);
+    cmd.args(rest);
+    cmd.env(REAL_CARGO, cargo);
+    let status = match cmd.status() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cargo-compact: cannot run {}: {e}", cargo.display());
+            return ExitCode::from(127);
+        }
+    };
+    if status.success()
+        && let Some(t) = target_dir_for(rest)
+        && t.is_dir()
+    {
+        spawn_reclaim(&t);
+    }
+    ExitCode::from(status.code().unwrap_or(1).clamp(0, 255) as u8)
+}
+
+/// Start `cargo-compact daemon --detach --idle 0 --swap` for `t`, detached and
+/// silent. Failure here is never fatal: the build already succeeded.
+fn spawn_reclaim(t: &Path) {
+    if std::env::var_os("CARGO_COMPACT_NO_RECLAIM").is_some() {
+        return;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return;
+    };
+    let _ = Command::new(exe)
+        .args([
+            "daemon",
+            "--detach",
+            "--idle",
+            "0",
+            "--swap",
+            "--target-dir",
+        ])
+        .arg(t)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn();
 }

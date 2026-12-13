@@ -12,6 +12,10 @@ pub struct Args {
     pub level: Option<Level>,
     pub threads: Option<u32>,
     pub idle: Option<u64>,
+    /// Wait for this pid to exit before acting. A build script runs *inside* a
+    /// build, so deleting then removes artifacts cargo is still using. Waiting
+    /// for the parent cargo to exit is the only safe moment to reclaim.
+    pub wait_pid: Option<u32>,
 }
 
 /// Boolean switches packed into a bitmask: one byte, trivially extensible.
@@ -37,17 +41,29 @@ impl Flags {
     }
 
     #[inline]
-    pub fn dry_run(self) -> bool { self.has(Self::DRY_RUN) }
+    pub fn dry_run(self) -> bool {
+        self.has(Self::DRY_RUN)
+    }
     #[inline]
-    pub fn swap(self) -> bool { self.has(Self::SWAP) }
+    pub fn swap(self) -> bool {
+        self.has(Self::SWAP)
+    }
     #[inline]
-    pub fn json(self) -> bool { self.has(Self::JSON) }
+    pub fn json(self) -> bool {
+        self.has(Self::JSON)
+    }
     #[inline]
-    pub fn detach(self) -> bool { self.has(Self::DETACH) }
+    pub fn detach(self) -> bool {
+        self.has(Self::DETACH)
+    }
     #[inline]
-    pub fn watch(self) -> bool { self.has(Self::WATCH) }
+    pub fn watch(self) -> bool {
+        self.has(Self::WATCH)
+    }
     #[inline]
-    pub fn quiet(self) -> bool { self.has(Self::QUIET) }
+    pub fn quiet(self) -> bool {
+        self.has(Self::QUIET)
+    }
 }
 
 pub enum Parsed {
@@ -78,9 +94,15 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
             "--quiet" | "-q" => flags.set(Flags::QUIET),
             "--profile" => args.profile = argv.next(),
             "--target-dir" => args.target_dir = argv.next().map(PathBuf::from),
-            "--level" => args.level = argv.next().and_then(|v| v.parse::<u8>().ok()).map(Level::new),
+            "--level" => {
+                args.level = argv
+                    .next()
+                    .and_then(|v| v.parse::<u8>().ok())
+                    .map(Level::new)
+            }
             "--threads" => args.threads = argv.next().and_then(|v| v.parse().ok()),
             "--idle" => args.idle = argv.next().and_then(|v| v.parse().ok()),
+            "--wait-pid" => args.wait_pid = argv.next().and_then(|v| v.parse().ok()),
             other if other.starts_with('-') => return Err(format!("unknown flag {other}")),
             other => positional.push(other.to_string()),
         }
