@@ -24,25 +24,37 @@ pub fn extract_all(archive: &Path, root: &Path, skip_identical: bool) -> io::Res
         // restores the wrong file and the caller cannot tell.
         let dest = safe_join(root, Path::new(&e.path))?;
         if e.is_dir() {
-            // Directories get the same containment check as files: a live
-            // subdirectory replaced by a symlink would otherwise send
-            // `create_dir_all` outside the tree before any file is written.
-            ensure_inside(root, dest.parent().unwrap_or(&dest))?;
-            fs::create_dir_all(&dest)?;
+            restore_dir(root, &dest)?;
             continue;
         }
         if skip_identical && already_current(&dest, e) {
             continue;
         }
-        // A symlinked parent can still redirect the write even with a clean
-        // relative path, so check the resolved parent stays inside the tree.
-        if let Some(parent) = dest.parent() {
-            ensure_inside(root, parent)?;
-        }
-        extract_file(archive, e, &dest)?;
+        restore_file(archive, root, e, &dest)?;
         restored += 1;
     }
     Ok(restored)
+}
+
+/// Recreate one directory, refusing a parent that resolves outside the tree.
+///
+/// Directories get the same containment check as files: a live subdirectory
+/// replaced by a symlink would otherwise send `create_dir_all` outside the tree
+/// before any file is written.
+fn restore_dir(root: &Path, dest: &Path) -> io::Result<()> {
+    ensure_inside(root, dest.parent().unwrap_or(dest))?;
+    fs::create_dir_all(dest)
+}
+
+/// Write one file, checking the resolved parent first.
+///
+/// A symlinked parent can redirect the write even with a clean relative path,
+/// so the resolved parent has to stay inside the tree.
+fn restore_file(archive: &Path, root: &Path, e: &Entry, dest: &Path) -> io::Result<()> {
+    if let Some(parent) = dest.parent() {
+        ensure_inside(root, parent)?;
+    }
+    extract_file(archive, e, dest)
 }
 
 /// Join an archive path onto `root`, rejecting absolute paths and `..`.
