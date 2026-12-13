@@ -18,7 +18,11 @@ pub fn extract_all(archive: &Path, root: &Path, skip_identical: bool) -> io::Res
     let entries = read_index(archive)?;
     let mut restored = 0;
     for e in &entries {
-        let dest = root.join(&e.path);
+        // The index is data read from disk, so its paths are untrusted input:
+        // an absolute path or a `..` component would write outside the target
+        // tree. Refuse rather than sanitize, because a silently rewritten path
+        // restores the wrong file and the caller cannot tell.
+        let dest = safe_join(root, Path::new(&e.path))?;
         if e.is_dir() {
             fs::create_dir_all(&dest)?;
             continue;
@@ -26,10 +30,73 @@ pub fn extract_all(archive: &Path, root: &Path, skip_identical: bool) -> io::Res
         if skip_identical && already_current(&dest, e) {
             continue;
         }
+        // A symlinked parent can still redirect the write even with a clean
+        // relative path, so check the resolved parent stays inside the tree.
+        if let Some(parent) = dest.parent() {
+            ensure_inside(root, parent)?;
+        }
         extract_file(archive, e, &dest)?;
         restored += 1;
     }
     Ok(restored)
+}
+
+/// Join an archive path onto `root`, rejecting absolute paths and `..`.
+fn safe_join(root: &Path, rel: &Path) -> io::Result<std::path::PathBuf> {
+    use std::path::Component;
+    if rel.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("archive path is absolute: {}", rel.display()),
+        ));
+    }
+    for c in rel.components() {
+        if matches!(
+            c,
+            Component::ParentDir | Component::RootDir | Component::Prefix(_)
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("archive path escapes the tree: {}", rel.display()),
+            ));
+        }
+    }
+    Ok(root.join(rel))
+}
+
+/// Ensure `dir` resolves to somewhere under `root`. `dir` may not exist yet, so
+/// walk up to the nearest existing ancestor and check that instead.
+///
+/// That ancestor may legitimately be `root` itself or one of its parents, which
+/// is the normal case on a fresh restore: nothing under the tree exists yet, so
+/// there is no symlink to be redirected by. Only an existing ancestor that is
+/// *below* `root` and resolves outside it is an escape.
+fn ensure_inside(root: &Path, dir: &Path) -> io::Result<()> {
+    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let mut probe = dir;
+    loop {
+        match probe.canonicalize() {
+            Ok(real) => {
+                // `real.starts_with(root)`: inside the tree. `root.starts_with(real)`:
+                // an ancestor of the tree, which contains it and cannot redirect it.
+                return if real.starts_with(&root) || root.starts_with(&real) {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "refusing to write through {} outside the target tree",
+                            probe.display()
+                        ),
+                    ))
+                };
+            }
+            Err(_) => match probe.parent() {
+                Some(p) => probe = p,
+                None => return Ok(()),
+            },
+        }
+    }
 }
 
 /// Decompress one file's frame straight to disk in fixed-size chunks, so peak

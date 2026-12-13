@@ -400,3 +400,51 @@ fn repeated_rebuilds_do_not_grow_the_archive() {
     assert_eq!(fs::read(out.join("big.bin")).unwrap().len(), body.len());
     let _ = fs::remove_dir_all(&d);
 }
+
+/// An archive is data read from disk, so its paths are untrusted. A `..`
+/// component must be refused, not sanitized: a silently rewritten path restores
+/// the wrong file and the caller cannot tell.
+#[test]
+fn extraction_refuses_paths_that_escape_the_tree() {
+    use cargo_compact::format;
+    use std::io::Write;
+
+    let d = scratch("escape");
+    let arch = d.join("evil.ccar");
+
+    // Hand-build an archive whose single entry escapes the tree. The index is
+    // the untrusted part, so it is written directly rather than via pack_dir.
+    let body = b"payload";
+    let frame = zstd::encode_all(&body[..], 1).unwrap();
+    let mut f = fs::File::create(&arch).unwrap();
+    format::write_header(&mut f).unwrap();
+    f.write_all(&frame).unwrap();
+    let index_at = format::HEADER_LEN as u64 + frame.len() as u64;
+    let entry = format::Entry {
+        path: "../escaped.txt".into(),
+        mode: 0o100644,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        raw_len: body.len() as u64,
+        hash: hash64(body),
+        comp_off: format::HEADER_LEN as u64,
+        comp_len: frame.len() as u64,
+    };
+    let index = format::encode_index(&[entry]);
+    f.write_all(&index).unwrap();
+    f.write_all(&format::footer(index_at)).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let out = d.join("restored");
+    let err = extract_all(&arch, &out, false).expect_err("path escape must be refused");
+    assert!(
+        err.to_string().contains("escapes"),
+        "unexpected error: {err}"
+    );
+    assert!(
+        !d.join("escaped.txt").exists(),
+        "a file was written outside the target tree"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
