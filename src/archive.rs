@@ -318,90 +318,7 @@ pub fn pack_dir(
         let batch: Vec<Plan> = decisions.by_ref().take(n).collect();
         let mut frames = compress_many(&batch, level, threads)?;
         for plan in batch {
-            match plan {
-                Plan::Skip => stats.unsupported += 1,
-                Plan::Dir(entry) => entries.push(entry),
-                Plan::Reused { entry, off, len } => {
-                    // The slow path builds `entry` from the file, so it has no
-                    // frame offset of its own; `off`/`len` are the source span.
-                    // Handing the sink the bare entry would point it at offset
-                    // zero. In append mode the frame never moves, so `at ==
-                    // off`; a rebuild copies it, and the copy is what the index
-                    // must name.
-                    let source = Entry {
-                        comp_off: off,
-                        comp_len: len,
-                        ..entry
-                    };
-                    let at = sink.reuse(&source)?;
-                    entries.push(Entry {
-                        comp_off: at,
-                        ..source
-                    });
-                }
-                Plan::Fresh { entry, .. } => {
-                    let outcome = frames.pop_front().ok_or_else(|| {
-                        io::Error::other(format!("no compressed frame produced for {}", entry.path))
-                    })?;
-                    match outcome {
-                        // The worker read the file and found the bytes
-                        // unchanged, so the old frame is kept — the same
-                        // decision planning used to make, minus the extra read.
-                        Outcome::Reuse(old) => {
-                            stats.reused += 1;
-                            stats.recompressed = stats.recompressed.saturating_sub(1);
-                            // Identity comes from the frame being kept, not from
-                            // the plan: the plan only saw the metadata and left
-                            // `hash` unset, and its `raw_len` is the length before
-                            // the worker read the file. Taking it from `old` keeps
-                            // the index describing the bytes that are actually
-                            // stored.
-                            let source = Entry {
-                                path: entry.path,
-                                mode: entry.mode,
-                                mtime_sec: entry.mtime_sec,
-                                mtime_nsec: entry.mtime_nsec,
-                                ..old
-                            };
-                            let at = sink.reuse(&source)?;
-                            entries.push(Entry {
-                                comp_off: at,
-                                ..source
-                            });
-                        }
-                        Outcome::Fresh(payload) => {
-                            // A large file's frame is on a spool file, not in
-                            // memory. Copy it in and drop the spool immediately
-                            // so a failure later cannot leak it.
-                            let (at, comp_len) = match payload.streamed {
-                                Some(s) => {
-                                    let at = sink.fresh_from(&s.spool, s.comp_len)?;
-                                    // Best-effort: the spool is a scratch copy and
-                                    // a leftover is reported, never fatal.
-                                    if let Err(e) = std::fs::remove_file(&s.spool) {
-                                        eprintln!(
-                                            "cargo-compact: could not remove spool {}: {e}",
-                                            s.spool.display()
-                                        );
-                                    }
-                                    (at, s.comp_len)
-                                }
-                                None => (sink.fresh(&payload.frame)?, payload.frame.len() as u64),
-                            };
-                            // Length and hash come from the same bytes as the
-                            // frame, so a file rewritten mid-pack cannot leave
-                            // a stale identity.
-                            entries.push(Entry {
-                                raw_len: payload.raw_len,
-                                hash: payload.hash,
-                                comp_off: at,
-                                comp_len,
-                                ..entry
-                            });
-                        }
-                    }
-                }
-            }
+            write_plan(plan, &mut frames, &mut sink, &mut entries, &mut stats)?;
         }
     }
 
@@ -645,6 +562,102 @@ fn load_previous(previous: Option<&Path>) -> (Vec<Entry>, Option<File>) {
         (Ok(entries), Ok(file)) => (entries, Some(file)),
         _ => (Vec::new(), None),
     }
+}
+
+/// Emit one plan's bytes into the archive and record its index entry.
+///
+/// The three arms differ only in where the compressed bytes come from — an old
+/// frame copied in place, a worker's fresh frame, or already-spooled output for
+/// a file too large to buffer.
+fn write_plan(
+    plan: Plan,
+    frames: &mut std::collections::VecDeque<Outcome>,
+    sink: &mut Sink<'_>,
+    entries: &mut Vec<Entry>,
+    stats: &mut PackStats,
+) -> io::Result<()> {
+    match plan {
+        Plan::Skip => stats.unsupported += 1,
+        Plan::Dir(entry) => entries.push(entry),
+        Plan::Reused { entry, off, len } => {
+            // The slow path builds `entry` from the file, so it has no frame
+            // offset of its own; `off`/`len` are the source span. Handing the
+            // sink the bare entry would point it at offset zero. In append mode
+            // the frame never moves, so `at == off`; a rebuild copies it, and
+            // the copy is what the index must name.
+            let source = Entry {
+                comp_off: off,
+                comp_len: len,
+                ..entry
+            };
+            let at = sink.reuse(&source)?;
+            entries.push(Entry {
+                comp_off: at,
+                ..source
+            });
+        }
+        Plan::Fresh { entry, .. } => {
+            let outcome = frames.pop_front().ok_or_else(|| {
+                io::Error::other(format!("no compressed frame produced for {}", entry.path))
+            })?;
+            match outcome {
+                // The worker read the file and found the bytes unchanged, so
+                // the old frame is kept — the same decision planning used to
+                // make, minus the extra read.
+                Outcome::Reuse(old) => {
+                    stats.reused += 1;
+                    stats.recompressed = stats.recompressed.saturating_sub(1);
+                    // Identity comes from the frame being kept, not from the
+                    // plan: the plan only saw the metadata and left `hash`
+                    // unset, and its `raw_len` is the length before the worker
+                    // read the file. Taking it from `old` keeps the index
+                    // describing the bytes that are actually stored.
+                    let source = Entry {
+                        path: entry.path,
+                        mode: entry.mode,
+                        mtime_sec: entry.mtime_sec,
+                        mtime_nsec: entry.mtime_nsec,
+                        ..old
+                    };
+                    let at = sink.reuse(&source)?;
+                    entries.push(Entry {
+                        comp_off: at,
+                        ..source
+                    });
+                }
+                Outcome::Fresh(payload) => {
+                    // A large file's frame is on a spool file, not in memory.
+                    // Copy it in and drop the spool immediately so a failure
+                    // later cannot leak it.
+                    let (at, comp_len) = match payload.streamed {
+                        Some(s) => {
+                            let at = sink.fresh_from(&s.spool, s.comp_len)?;
+                            // Best-effort: the spool is a scratch copy and a
+                            // leftover is reported, never fatal.
+                            if let Err(e) = std::fs::remove_file(&s.spool) {
+                                eprintln!(
+                                    "cargo-compact: could not remove spool {}: {e}",
+                                    s.spool.display()
+                                );
+                            }
+                            (at, s.comp_len)
+                        }
+                        None => (sink.fresh(&payload.frame)?, payload.frame.len() as u64),
+                    };
+                    // Length and hash come from the same bytes as the frame, so
+                    // a file rewritten mid-pack cannot leave a stale identity.
+                    entries.push(Entry {
+                        raw_len: payload.raw_len,
+                        hash: payload.hash,
+                        comp_off: at,
+                        comp_len,
+                        ..entry
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Where new frames may start, or `None` to rebuild from scratch.
