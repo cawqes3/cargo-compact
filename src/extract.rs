@@ -24,6 +24,10 @@ pub fn extract_all(archive: &Path, root: &Path, skip_identical: bool) -> io::Res
         // restores the wrong file and the caller cannot tell.
         let dest = safe_join(root, Path::new(&e.path))?;
         if e.is_dir() {
+            // Directories get the same containment check as files: a live
+            // subdirectory replaced by a symlink would otherwise send
+            // `create_dir_all` outside the tree before any file is written.
+            ensure_inside(root, dest.parent().unwrap_or(&dest))?;
             fs::create_dir_all(&dest)?;
             continue;
         }

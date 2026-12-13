@@ -561,6 +561,35 @@ fn extraction_refuses_paths_that_escape_the_tree() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A clean relative path is not enough: a live directory replaced by a symlink
+/// redirects the restore outside the tree even though the archive path is safe.
+#[cfg(unix)]
+#[test]
+fn extraction_refuses_a_symlinked_subdirectory() {
+    let d = scratch("symdir");
+    write(&d, "sub/x.bin", b"payload");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    let outside = d.join("outside");
+    fs::create_dir_all(&outside).unwrap();
+    let tree = d.join("tree");
+    fs::remove_dir_all(tree.join("sub")).unwrap();
+    std::os::unix::fs::symlink(&outside, tree.join("sub")).unwrap();
+
+    let err = extract_all(&arch, &tree, false).expect_err("symlinked directory must be refused");
+    assert!(
+        err.to_string().contains("outside the target tree"),
+        "unexpected error: {err}"
+    );
+    assert_eq!(
+        fs::read_dir(&outside).unwrap().count(),
+        0,
+        "a file was written through the symlink"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// A file larger than the buffer threshold must take the streaming path and
 /// still restore byte-for-byte, with no spool left behind.
 #[test]
