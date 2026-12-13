@@ -448,3 +448,34 @@ fn extraction_refuses_paths_that_escape_the_tree() {
     );
     let _ = fs::remove_dir_all(&d);
 }
+
+/// A file larger than the buffer threshold must take the streaming path and
+/// still restore byte-for-byte, with no spool left behind.
+#[test]
+fn large_files_stream_and_roundtrip_without_a_spool_leak() {
+    let d = scratch("stream");
+    // Force the streaming branch with a tiny threshold so the test does not
+    // have to write 24 MiB.
+    // SAFETY-free: the env var is read at pack time inside this process.
+    unsafe { std::env::set_var("CARGO_COMPACT_LARGE_BYTES", "1024") };
+
+    let body: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8).collect();
+    write(&d, "big.bin", &body);
+    let arch = d.join("a.ccar");
+    let stats = pack_dir(&d.join("tree"), &arch, Level::default(), 1, None).unwrap();
+    assert_eq!(stats.files, 1);
+
+    // The spool must not survive a successful pack.
+    let spools: Vec<_> = fs::read_dir(d.join("tree"))
+        .unwrap()
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".ccstream"))
+        .collect();
+    assert!(spools.is_empty(), "a .ccstream spool was left behind");
+
+    let out = d.join("restored");
+    extract_all(&arch, &out, false).unwrap();
+    assert_eq!(fs::read(out.join("big.bin")).unwrap(), body);
+    unsafe { std::env::remove_var("CARGO_COMPACT_LARGE_BYTES") };
+    let _ = fs::remove_dir_all(&d);
+}

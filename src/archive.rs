@@ -279,7 +279,17 @@ pub fn pack_dir(
                             });
                         }
                         Outcome::Fresh(payload) => {
-                            let at = sink.fresh(&payload.frame)?;
+                            // A large file's frame is on a spool file, not in
+                            // memory. Copy it in and drop the spool immediately
+                            // so a failure later cannot leak it.
+                            let (at, comp_len) = match payload.streamed {
+                                Some(s) => {
+                                    let at = sink.fresh_from(&s.spool, s.comp_len)?;
+                                    let _ = std::fs::remove_file(&s.spool);
+                                    (at, s.comp_len)
+                                }
+                                None => (sink.fresh(&payload.frame)?, payload.frame.len() as u64),
+                            };
                             // Length and hash come from the same bytes as the
                             // frame, so a file rewritten mid-pack cannot leave
                             // a stale identity.
@@ -287,7 +297,7 @@ pub fn pack_dir(
                                 raw_len: payload.raw_len,
                                 hash: payload.hash,
                                 comp_off: at,
-                                comp_len: payload.frame.len() as u64,
+                                comp_len,
                                 ..entry
                             });
                         }
@@ -391,6 +401,26 @@ impl<'a> Sink<'a> {
         self.file.seek(SeekFrom::Start(at))?;
         self.file.write_all(frame)?;
         self.cursor = at + frame.len() as u64;
+        self.high_water = self.high_water.max(self.cursor);
+        Ok(at)
+    }
+
+    /// Append a frame that was compressed straight to a spool file, copying it
+    /// in chunks so the compressed bytes are never resident.
+    fn fresh_from(&mut self, spool: &Path, expected: u64) -> io::Result<u64> {
+        let at = self.cursor;
+        self.file.seek(SeekFrom::Start(at))?;
+        let mut src = io::BufReader::with_capacity(STREAM_CHUNK, File::open(spool)?);
+        let copied = io::copy(&mut src, &mut self.file)?;
+        // The length recorded in the index must describe what was written, not
+        // what the spool claimed, or the frame span points past its end.
+        if copied != expected {
+            return Err(io::Error::other(format!(
+                "spooled frame for {} is {copied} bytes, expected {expected}",
+                spool.display()
+            )));
+        }
+        self.cursor = at + copied;
         self.high_water = self.high_water.max(self.cursor);
         Ok(at)
     }
@@ -555,6 +585,17 @@ struct Payload {
     frame: Vec<u8>,
     raw_len: u64,
     hash: u64,
+    /// Set when the file was too large to buffer: the compressed bytes are on
+    /// disk already and `frame` is empty. The caller finalises it.
+    streamed: Option<StreamedFrame>,
+}
+
+/// A compressed frame written straight to the archive's staging area because
+/// holding it in memory would break the cap.
+struct StreamedFrame {
+    /// Where the compressed bytes were written while counting them.
+    spool: PathBuf,
+    comp_len: u64,
 }
 
 /// Compress every `Plan::Fresh` payload in a batch, returning them in plan order.
@@ -642,6 +683,14 @@ enum Outcome {
 /// The read happens here and only here. Planning no longer touches file
 /// contents, which removes a whole extra pass over the tree.
 fn compress_file(path: &Path, prev: Option<&Entry>, level: Level) -> io::Result<Outcome> {
+    // A file bigger than the per-worker budget cannot be buffered without
+    // breaking the memory cap: one 144 MB object measured 299 MB RSS. Those
+    // stream through a spool file instead, so peak memory stays one chunk.
+    if let Ok(md) = std::fs::metadata(path)
+        && md.len() > large_threshold()
+    {
+        return compress_streamed(path, prev, level, md.len());
+    }
     let mut raw = Vec::new();
     File::open(path)?.read_to_end(&mut raw)?;
     let raw_len = raw.len() as u64;
@@ -660,11 +709,89 @@ fn compress_file(path: &Path, prev: Option<&Entry>, level: Level) -> io::Result<
         frame,
         raw_len,
         hash,
+        streamed: None,
     }))
 }
 
 fn compress_frame(raw: &[u8], level: Level) -> io::Result<Vec<u8>> {
     zstd::encode_all(raw, level.get() as i32).map_err(|e| io::Error::other(e.to_string()))
+}
+
+/// Files above this size stream instead of buffering. Kept under the in-flight
+/// budget so one large file plus the workers still fits the cap.
+fn large_threshold() -> u64 {
+    const MIB: u64 = 1024 * 1024;
+    std::env::var("CARGO_COMPACT_LARGE_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(16 * MIB)
+}
+
+/// Size of the chunks used when streaming a large file through zstd.
+const STREAM_CHUNK: usize = 128 * 1024;
+
+/// Hash and compress a file that is too large to hold in memory.
+///
+/// The file is read twice: once to hash the exact bytes, once to compress them.
+/// Both passes are chunked, so peak memory is one chunk regardless of file size.
+/// The compressed output goes to a spool file rather than a `Vec`, which is what
+/// makes the cap hold for arbitrarily large artifacts.
+fn compress_streamed(
+    path: &Path,
+    prev: Option<&Entry>,
+    level: Level,
+    raw_len: u64,
+) -> io::Result<Outcome> {
+    let hash = hash_file(path)?;
+    if let Some(old) = prev
+        && old.raw_len == raw_len
+        && old.hash == hash
+        && old.comp_len > 0
+    {
+        return Ok(Outcome::Reuse(old.clone()));
+    }
+    let spool = spool_path(path);
+    let comp_len = compress_to_spool(path, &spool, level)?;
+    Ok(Outcome::Fresh(Payload {
+        frame: Vec::new(),
+        raw_len,
+        hash,
+        streamed: Some(StreamedFrame { spool, comp_len }),
+    }))
+}
+
+/// Hash a file in fixed-size chunks; its size never affects peak memory.
+fn hash_file(path: &Path) -> io::Result<u64> {
+    let mut f = File::open(path)?;
+    let mut buf = vec![0u8; STREAM_CHUNK];
+    let mut h = format::Hash64::new();
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(h.finish())
+}
+
+/// Compress `src` into `dst` chunk by chunk, returning the compressed length.
+fn compress_to_spool(src: &Path, dst: &Path, level: Level) -> io::Result<u64> {
+    let mut input = io::BufReader::with_capacity(STREAM_CHUNK, File::open(src)?);
+    let out = File::create(dst)?;
+    let mut enc = zstd::stream::write::Encoder::new(out, level.get() as i32)
+        .map_err(|e| io::Error::other(e.to_string()))?;
+    io::copy(&mut input, &mut enc)?;
+    let mut out = enc.finish().map_err(|e| io::Error::other(e.to_string()))?;
+    out.flush()?;
+    Ok(out.metadata()?.len())
+}
+
+/// Where a streamed frame is staged before it is copied into the archive.
+fn spool_path(src: &Path) -> PathBuf {
+    let mut s = src.as_os_str().to_owned();
+    s.push(".ccstream");
+    PathBuf::from(s)
 }
 
 /// Bytes of uncompressed input allowed to be resident across all compression
