@@ -161,9 +161,7 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
         ));
     }
     let out = archive_path(target_dir);
-    if let Some(dir) = out.parent() {
-        fs::create_dir_all(dir)?;
-    }
+    ensure_archive_dir(&out)?;
     let previous = out.is_file().then(|| out.clone());
     // A tree with no regular files is not a reason to throw away the only copy
     // of what used to be there. `pack_dir` writes as it goes, so a directory-only
@@ -199,6 +197,14 @@ fn refuse_incomplete(stats: &PackStats) -> io::Result<()> {
         "{} entries cannot be archived (symlinks or special files); target/ kept, archive written",
         stats.unsupported
     )))
+}
+
+/// Create the directory the archive will be written into.
+fn ensure_archive_dir(out: &Path) -> io::Result<()> {
+    match out.parent() {
+        Some(dir) => fs::create_dir_all(dir),
+        None => Ok(()),
+    }
 }
 
 /// Run the pack into the staging path, mapping failures to the caller's terms.
