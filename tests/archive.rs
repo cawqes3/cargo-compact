@@ -1,6 +1,6 @@
 use cargo_compact::archive::{pack_dir, read_index};
 use cargo_compact::extract::extract_all;
-use cargo_compact::format::{fnv1a, Fnv1a};
+use cargo_compact::format::{hash64, Hash64};
 use cargo_compact::Level;
 use std::fs;
 #[cfg(unix)]
@@ -212,11 +212,16 @@ fn symlinks_are_counted_and_block_a_swap() {
 #[test]
 fn incremental_hash_matches_one_shot() {
     let data = b"the quick brown fox jumps over the lazy dog";
-    let mut h = Fnv1a::new();
-    for chunk in data.chunks(7) {
-        h.update(chunk);
+    for size in [1, 2, 3, 7, 8, 9, 16, 64] {
+        let mut h = Hash64::new();
+        for chunk in data.chunks(size) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finish(), hash64(data), "chunk size {size} changed the hash");
     }
-    assert_eq!(h.finish(), fnv1a(data));
+    // Length matters: a short file must not collide with a zero-padded one.
+    assert_ne!(hash64(b"a"), hash64(b"a\0"));
+    assert_ne!(hash64(b""), hash64(&[0u8; 8]));
 }
 
 /// A repack that drops entries makes the index shorter. The reader finds the

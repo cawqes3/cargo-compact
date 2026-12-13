@@ -50,42 +50,79 @@ impl Entry {
     }
 }
 
-const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+const HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
+const HASH_MUL: u64 = 0x517c_c1b7_2722_0a95;
 
-/// Incremental FNV-1a, so a file can be hashed in fixed-size chunks and never
-/// held in memory whole.
+/// Content hash used to decide whether a touched file still matches its
+/// archived frame.
+///
+/// FNV-1a was the first choice here and cost ~40% of compression time: it
+/// consumes one byte per round with a serial dependency, so it runs at roughly
+/// 1 GB/s. Artifacts are hundreds of megabytes, which made the hash the second
+/// most expensive thing a pack did. This folds eight bytes per round instead,
+/// keeps the same incremental contract, and is only ever compared for equality,
+/// so it does not need cryptographic strength.
 #[derive(Debug, Clone)]
-pub struct Fnv1a(u64);
+pub struct Hash64 {
+    state: u64,
+    /// Bytes that did not fill a whole word yet, so update can be called with
+    /// arbitrary chunk boundaries and still hash the same stream.
+    tail: [u8; 8],
+    tail_len: usize,
+}
 
-impl Fnv1a {
+impl Hash64 {
     pub fn new() -> Self {
-        Fnv1a(FNV_OFFSET)
+        Hash64 { state: HASH_SEED, tail: [0; 8], tail_len: 0 }
     }
 
-    pub fn update(&mut self, bytes: &[u8]) {
-        let mut h = self.0;
-        for &b in bytes {
-            h ^= b as u64;
-            h = h.wrapping_mul(FNV_PRIME);
+    #[inline]
+    fn mix(&mut self, word: u64) {
+        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(HASH_MUL);
+    }
+
+    pub fn update(&mut self, mut bytes: &[u8]) {
+        if self.tail_len > 0 {
+            let take = (8 - self.tail_len).min(bytes.len());
+            self.tail[self.tail_len..self.tail_len + take].copy_from_slice(&bytes[..take]);
+            self.tail_len += take;
+            bytes = &bytes[take..];
+            if self.tail_len < 8 {
+                return;
+            }
+            let word = u64::from_le_bytes(self.tail);
+            self.mix(word);
+            self.tail_len = 0;
         }
-        self.0 = h;
+        let mut words = bytes.chunks_exact(8);
+        for w in words.by_ref() {
+            self.mix(u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]));
+        }
+        let rest = words.remainder();
+        self.tail[..rest.len()].copy_from_slice(rest);
+        self.tail_len = rest.len();
     }
 
     pub fn finish(&self) -> u64 {
-        self.0
+        // Fold the partial word in with its length so "a" and "a\0" differ.
+        let mut h = self.state;
+        let mut word = [0u8; 8];
+        word[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(word) ^ (self.tail_len as u64))
+            .wrapping_mul(HASH_MUL);
+        h
     }
 }
 
-impl Default for Fnv1a {
+impl Default for Hash64 {
     fn default() -> Self {
         Self::new()
     }
 }
 
 /// One-shot hash of an in-memory slice.
-pub fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h = Fnv1a::new();
+pub fn hash64(bytes: &[u8]) -> u64 {
+    let mut h = Hash64::new();
     h.update(bytes);
     h.finish()
 }

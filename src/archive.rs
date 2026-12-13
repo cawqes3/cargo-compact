@@ -551,7 +551,7 @@ fn compress_file(path: &Path, prev: Option<&Entry>, level: Level) -> io::Result<
     let mut raw = Vec::new();
     File::open(path)?.read_to_end(&mut raw)?;
     let raw_len = raw.len() as u64;
-    let hash = format::fnv1a(&raw);
+    let hash = format::hash64(&raw);
     // Same identity as the previous frame: keep the old bytes and skip zstd.
     // mtime moved but content did not, which is common after a rebuild.
     if let Some(old) = prev

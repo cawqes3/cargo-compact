@@ -89,5 +89,5 @@ fn already_current(dest: &Path, e: &Entry) -> bool {
     if f.read_to_end(&mut buf).is_err() {
         return false;
     }
-    format::fnv1a(&buf) == e.hash
+    format::hash64(&buf) == e.hash
 }
