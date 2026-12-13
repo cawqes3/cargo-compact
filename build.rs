@@ -31,8 +31,14 @@ fn main() {
     };
 
     // Best effort: a missing binary or read-only target must not fail the build.
+    //
+    // `--swap` is what makes autostart actually worth having. Without it the
+    // daemon archives the tree and leaves every uncompacted byte in place, so
+    // the user pays the compression cost and reclaims nothing. The daemon only
+    // packs once the tree has been idle, and re-verifies the archive before
+    // deleting, so this cannot race an active build.
     if let Err(e) = Command::new(exe)
-        .args(["daemon", "--detach", "--target-dir"])
+        .args(["daemon", "--detach", "--swap", "--target-dir"])
         .arg(&target_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())

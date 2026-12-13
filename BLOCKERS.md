@@ -1,0 +1,136 @@
+# Blockers
+
+Open defects and unfinished work, with the evidence behind each. Every entry
+names what breaks, why, and what the fix has to preserve. Items are removed
+from this file only when a test covers the failure.
+
+Last measured on a 293 MB tree, 2100 files, 10-core machine.
+
+## 1. The daemon never frees the uncompacted bytes — CLOSED
+
+`src/cli/commands.rs` passed `false` for swap, and `detach()` did not forward
+the flag either, so an automatically started daemon archived `target/` and left
+every uncompacted byte on disk. The build hook now passes `--swap`, `detach`
+forwards it, and the daemon honours it. Verified end-to-end: a detached daemon
+removes the tree and `unpack` restores it.
+
+**Fix must preserve:** the daemon packs only when the tree is idle, so a build
+is not holding open files. The existing `idle_for` check runs before packing
+and stays.
+
+## 2. Sibling target directories share one archive
+
+`src/packer.rs`:
+
+```rust
+pub fn archive_path(target_dir: &Path) -> PathBuf {
+    let project = target_dir.parent().unwrap_or(target_dir);
+    project.join(ARCHIVE_DIR).join(ARCHIVE_NAME)
+}
+```
+
+Every target directory under one project maps to the same
+`.cargo-compact/target.ccar`, but `src/lockfile.rs` takes the lock inside the
+target directory. `target/` and `target2/` therefore take *different* locks and
+write the *same* file. Two daemons can clobber each other, and the loser's tree
+is deleted against a recovery index that belongs to its sibling.
+
+**Fix must preserve:** single-target projects must keep finding their existing
+`target.ccar`. A legacy archive must not be silently claimed by a sibling.
+
+## 3. Compression threads reach only ~64% utilization
+
+A profile of a 0.53 s pack shows 1.36 CPU-seconds of work, i.e. 2.6 of 4 threads
+busy. Work is split into batches of at most `BATCH_BYTES` and each batch is a
+barrier: the writer cannot start until every frame in the batch is done.
+
+Measured directly, batch wall time is set by the slowest file, not by total
+work:
+
+```
+batch n=708 took 41 ms
+batch n=11  took 43 ms
+```
+
+64x the work in the same time. Batching bounds memory (a hard requirement) but
+throws away parallelism to do it.
+
+**Fix must preserve:** peak RSS stays under the 100 MB hard cap. Measured today
+at 63-73 MB. The in-flight byte budget is what enforces this and must keep
+working when batches are replaced by continuous draining.
+
+## 4. Long-distance matching cannot help this format
+
+Recorded because the measurements are easy to misread, and an earlier draft of
+this file misread them.
+
+Against a single solid `tar` stream, a wider window looks like a large win:
+
+| window | stream RSS | size |
+|---|---|---|
+| none | 92 MB | 100.8 MB |
+| 8 MB | 34 MB | 87.8 MB (-12.9%) |
+| 32 MB | 60 MB | 81.2 MB (-19.4%) |
+| 128 MB | 163 MB | 77.9 MB (-22.7%) |
+
+That gain belongs to *solid framing*, not to the window. LDM finds matches
+across a frame; this format writes one frame per file, so within any one frame
+the window has nothing extra to reach. Measured on the real two-thousand-file
+tree with the actual per-file framing:
+
+| config | time | archive |
+|---|---|---|
+| per-file, no LDM | 899 ms | 128.0 MB |
+| per-file, LDM 8 MiB | 1192 ms | 126.7 MB |
+
+**1.0% smaller for 33% more time.** Configuring a window would make the tool
+measurably worse, so it is not done. Solid framing of small files is the only
+route to that -15.6%, and it costs incremental reuse: one changed file
+recompresses its whole block.
+
+**Fix must preserve:** if blocking is ever implemented, reuse for large
+artifacts. Only small files may be grouped.
+
+**Not measured:** the decompression side. Unpack peaks at 25 MB today, and any
+future window work has to hold that low, because many agents unpacking cold at
+once is the scenario the memory cap exists to protect.
+
+## 5. Pack time is ~0.53 s, target is 0.3 s
+
+Profiled contribution of a 0.53 s pack:
+
+| phase | share |
+|---|---|
+| zstd compression | 61.5% |
+| zstd entropy coders | 10.5% |
+| profiler overhead | 10.5% |
+| unresolved | 5.2% |
+| std/alloc | 2.7% |
+| our hash | 1.1% |
+
+zstd is ~72% of the work, so parallelism alone bottoms out near 0.34 s. Reaching
+0.3 s needs the concurrency fix (3) plus either level 1 (+6% archive) or a
+reduction in zstd's own work.
+
+`DEBUG=0` cuts the tree 45% and pack time 55%, but removes backtrace line
+numbers, so it is a user decision and not a default.
+
+## Closed
+
+- **Failed pack stranded a full-size `target.tmp`.** Fixed with a `Drop` guard
+  on `Sink`. Covered by `failed_pack_leaves_no_temp_archive`.
+- **No fsync before deleting the tree.** `flush()` on a raw `File` is a no-op,
+  so the archive looked durable and was not. Now `sync_all` on the archive and
+  its parent directory.
+- **Tree deleted without re-reading the archive.** The index is now decoded and
+  every frame span bounds-checked before any delete.
+- **TOCTOU: files written during the pack were deleted.** Now the tree is
+  re-walked and the swap refuses if anything appeared or changed. Covered by
+  `drift_after_pack_reports_a_file_that_appeared_late`.
+- **Dropped compression errors shifted frames onto the wrong files.** Failures
+  now propagate with the path that caused them.
+- **Shrinking repack left a stale footer.** The file is now truncated to the new
+  footer. Covered by `shrinking_repack_commits_the_new_footer`.
+- **Symlink could pass the idle check** via its target's metadata and then be
+  deleted. Covered by `symlink_cannot_pass_the_idle_check`.
+- **Byte-at-a-time hash** cost ~40% of pack time. Replaced; pack 0.65 -> 0.53 s.

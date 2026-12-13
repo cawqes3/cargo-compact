@@ -192,8 +192,14 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     // Compression is in-process, so no external tools are needed. Repacking is
     // allowed on an existing archive: that is the incremental path, and gating
     // on `!exists()` meant an automatically started daemon compacted once ever.
+    //
+    // `swap` is the caller's choice, not ours. Passing `false` here archived
+    // the tree and then left every uncompacted byte on disk, which is the one
+    // thing this tool is supposed to prevent. Deleting is safe at this point
+    // because `wait_idle` above has already established that no build is
+    // touching the tree, and `pack` re-verifies the archive before deleting.
     let threads = a.threads.unwrap_or_else(default_threads);
-    if let Err(e) = pack(t, a.level.unwrap_or_default(), threads, false) {
+    if let Err(e) = pack(t, a.level.unwrap_or_default(), threads, f.swap()) {
         eprintln!("cargo-compact: pack failed: {e}");
     }
     ExitCode::SUCCESS
@@ -241,6 +247,11 @@ fn detach(t: &Path, profile: &str, a: &Args, idle: std::time::Duration, f: &Flag
     }
     if f.quiet() {
         cmd.arg("--quiet");
+    }
+    // Same reason as threads and level: the child is the one that acts, so a
+    // flag left behind here changes what the daemon does, not what was asked.
+    if f.swap() {
+        cmd.arg("--swap");
     }
     let spawned = cmd
         .stdin(std::process::Stdio::null())

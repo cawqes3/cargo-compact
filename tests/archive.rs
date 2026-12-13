@@ -305,3 +305,32 @@ fn drift_after_pack_reports_a_file_that_appeared_late() {
     assert_eq!(drifted, vec!["late.bin".to_string()], "late file not detected");
     let _ = fs::remove_dir_all(&d);
 }
+
+/// A tool that exists to reclaim disk must not strand its own leftovers. A
+/// failed build-from-scratch used to leave a full-size `target.tmp` behind.
+#[cfg(unix)]
+#[test]
+fn failed_pack_leaves_no_temp_archive() {
+    use std::os::unix::fs::PermissionsExt;
+    let d = scratch("tmpclean");
+    write(&d, "a.bin", &[9u8; 8192]);
+    write(&d, "b.bin", b"second");
+    let arch = d.join("a.ccar");
+
+    // Make one file unreadable so the worker fails mid-pack, after the staged
+    // file has already been created.
+    let victim = d.join("tree/a.bin");
+    let mut perms = fs::metadata(&victim).unwrap().permissions();
+    perms.set_mode(0o000);
+    fs::set_permissions(&victim, perms).unwrap();
+
+    let result = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None);
+    // Root can read regardless of permissions; skip the assertion if so.
+    if result.is_ok() {
+        let _ = fs::remove_dir_all(&d);
+        return;
+    }
+    assert!(!arch.with_extension("tmp").exists(), "temp archive left behind");
+    assert!(!arch.exists(), "a failed pack must not publish an archive");
+    let _ = fs::remove_dir_all(&d);
+}

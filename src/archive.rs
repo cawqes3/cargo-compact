@@ -294,6 +294,25 @@ struct Sink<'a> {
     /// Highest offset any frame occupies, reused or fresh.
     high_water: u64,
     appending: bool,
+    /// Staging file, present only when building from scratch. Dropped on error
+    /// so a failed pack cannot strand a full-size archive next to the target.
+    tmp: Option<PathBuf>,
+}
+
+impl Drop for Sink<'_> {
+    fn drop(&mut self) {
+        // Only the staged build has a temp file, and only a successful
+        // `finish` clears it. Anything else — a read error, a full disk, a
+        // panic — leaves it for us to remove. A tool that exists to reclaim
+        // disk must not leak its own leftovers.
+        if let Some(tmp) = self.tmp.take() {
+            match fs::remove_file(&tmp) {
+                Ok(()) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => eprintln!("cargo-compact: could not remove {}: {e}", tmp.display()),
+            }
+        }
+    }
 }
 
 impl<'a> Sink<'a> {
@@ -305,6 +324,7 @@ impl<'a> Sink<'a> {
                 cursor: at,
                 high_water: at,
                 appending: true,
+                tmp: None,
             }),
             None => {
                 let tmp = archive.with_extension("tmp");
@@ -313,7 +333,14 @@ impl<'a> Sink<'a> {
                 }
                 let mut file = File::create(&tmp)?;
                 format::write_header(&mut file)?;
-                Ok(Sink { file, src, cursor: format::HEADER_LEN as u64, high_water: format::HEADER_LEN as u64, appending: false })
+                Ok(Sink {
+                    file,
+                    src,
+                    cursor: format::HEADER_LEN as u64,
+                    high_water: format::HEADER_LEN as u64,
+                    appending: false,
+                    tmp: Some(tmp),
+                })
             }
         }
     }
@@ -365,9 +392,13 @@ impl<'a> Sink<'a> {
         Ok(())
     }
 
-    fn finish(self, archive: &Path, appending: Option<u64>) -> io::Result<()> {
+    fn finish(mut self, archive: &Path, appending: Option<u64>) -> io::Result<()> {
         if appending.is_none() {
-            fs::rename(archive.with_extension("tmp"), archive)?;
+            // Take the path out of `tmp` first: once the rename succeeds the
+            // staged file is the archive, and the Drop guard must not unlink
+            // it. If the rename fails, the guard still cleans up.
+            let tmp = self.tmp.take().unwrap_or_else(|| archive.with_extension("tmp"));
+            fs::rename(&tmp, archive)?;
         }
         Ok(())
     }
