@@ -8,15 +8,27 @@ Last measured on a 293 MB tree, 2100 files, 10-core machine.
 
 ## 1. The daemon never frees the uncompacted bytes — CLOSED
 
-`src/cli/commands.rs` passed `false` for swap, and `detach()` did not forward
-the flag either, so an automatically started daemon archived `target/` and left
-every uncompacted byte on disk. The build hook now passes `--swap`, `detach`
-forwards it, and the daemon honours it. Verified end-to-end: a detached daemon
-removes the tree and `unpack` restores it.
+The daemon archived `target/` and left every uncompacted byte on disk. It was
+"fixed" by making autostart pass `--swap`, then reverted after measurement.
 
-**Fix must preserve:** the daemon packs only when the tree is idle, so a build
-is not holding open files. The existing `idle_for` check runs before packing
-and stays.
+Deleting the tree makes every later build a cold build. Over 12 real ripgrep
+commits:
+
+| config | avg build | avg target | avg archive |
+|---|---|---|---|
+| stock cargo | 1.35 s | 418 MB | - |
+| archive after each build | 1.34 s | 418 MB | 191 MB |
+| archive + delete each build | **9.94 s** | 374 MB | 162 MB |
+
+7.4x slower to save 44 MB. Archiving in place costs nothing in build time, so
+autostart only archives. Reclaiming the tree stays an explicit `--swap`.
+
+This is where the tool differs from a stale-unit sweeper: sweeping removes
+artifacts cargo will never reuse, so the next build is unaffected. Deleting the
+whole tree removes artifacts cargo very much does reuse.
+
+**Fix must preserve:** autostart must never delete. `detach()` still forwards
+`--swap` when a user asks for it, and the manual path is unaffected.
 
 ## 2. Sibling target directories share one archive
 

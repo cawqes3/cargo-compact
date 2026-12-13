@@ -32,13 +32,14 @@ fn main() {
 
     // Best effort: a missing binary or read-only target must not fail the build.
     //
-    // `--swap` is what makes autostart actually worth having. Without it the
-    // daemon archives the tree and leaves every uncompacted byte in place, so
-    // the user pays the compression cost and reclaims nothing. The daemon only
-    // packs once the tree has been idle, and re-verifies the archive before
-    // deleting, so this cannot race an active build.
+    // Deliberately no `--swap`. Deleting the tree turns every later build into
+    // a cold build: measured on ripgrep over 12 commits, `--swap` averaged
+    // 9.9 s per build against 1.35 s for stock cargo, a 7.4x regression. The
+    // archive is cheap to maintain in place (pack adds ~644 ms and the tree
+    // stays warm), so autostart only ever archives. Reclaiming the tree is an
+    // explicit choice: `cargo compact pack --swap`.
     if let Err(e) = Command::new(exe)
-        .args(["daemon", "--detach", "--swap", "--target-dir"])
+        .args(["daemon", "--detach", "--target-dir"])
         .arg(&target_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
