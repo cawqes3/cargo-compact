@@ -97,7 +97,12 @@ fn main() {
         // The daemon is the only writer of the old layout, and it just started.
         // Removing the stale archive here is safe: the new format does not read
         // it, and leaving it defeats the point of compacting at all.
-        let _ = std::fs::remove_file(&legacy);
+        if let Err(e) = std::fs::remove_file(&legacy) {
+            eprintln!(
+                "cargo-compact: could not remove stale {}: {e}",
+                legacy.display()
+            );
+        }
     }
 }
 

@@ -669,7 +669,7 @@ fn spawn_reclaim(t: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
-    let _ = Command::new(exe)
+    let spawned = Command::new(exe)
         .args([
             "daemon",
             "--detach",
@@ -683,4 +683,9 @@ fn spawn_reclaim(t: &Path) {
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+    if let Err(e) = spawned {
+        // Not fatal: the build already succeeded and the tree is still intact.
+        // Reporting it is what keeps a silent no-reclaim from looking normal.
+        eprintln!("cargo-compact: could not start reclaim: {e}");
+    }
 }

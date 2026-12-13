@@ -393,7 +393,14 @@ pub fn pack_dir(
                             let (at, comp_len) = match payload.streamed {
                                 Some(s) => {
                                     let at = sink.fresh_from(&s.spool, s.comp_len)?;
-                                    let _ = std::fs::remove_file(&s.spool);
+                                    // Best-effort: the spool is a scratch copy and
+                                    // a leftover is reported, never fatal.
+                                    if let Err(e) = std::fs::remove_file(&s.spool) {
+                                        eprintln!(
+                                            "cargo-compact: could not remove spool {}: {e}",
+                                            s.spool.display()
+                                        );
+                                    }
                                     (at, s.comp_len)
                                 }
                                 None => (sink.fresh(&payload.frame)?, payload.frame.len() as u64),
@@ -486,8 +493,17 @@ impl Drop for Sink<'_> {
                 .and_then(|_| self.file.write_all(&tail))
                 .is_ok()
         {
-            let _ = self.file.set_len(at + tail.len() as u64);
-            let _ = self.file.sync_all();
+            // Restoring the old tail is best-effort by construction: this runs
+            // while unwinding or erroring, and there is no caller left to
+            // report to. A failure here leaves the archive as broken as it
+            // already was.
+            if let Err(e) = self
+                .file
+                .set_len(at + tail.len() as u64)
+                .and_then(|()| self.file.sync_all())
+            {
+                eprintln!("cargo-compact: could not restore the previous index: {e}");
+            }
         }
         // Only the staged build has a temp file, and only a successful
         // `finish` clears it. Anything else — a read error, a full disk, a
@@ -1227,7 +1243,10 @@ mod tests {
 
     fn scratch(tag: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!("cc-{tag}-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
+        // A leftover from an earlier panic is expected here, not an error.
+        if let Err(e) = fs::remove_dir_all(&d) {
+            assert_eq!(e.kind(), io::ErrorKind::NotFound, "stale scratch dir: {e}");
+        }
         fs::create_dir_all(d.join("tree/sub")).unwrap();
         d
     }
@@ -1259,6 +1278,6 @@ mod tests {
             before.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
             after.iter().map(|e| e.path.clone()).collect::<Vec<_>>(),
         );
-        let _ = fs::remove_dir_all(&d);
+        fs::remove_dir_all(&d).expect("cleanup");
     }
 }

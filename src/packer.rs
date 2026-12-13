@@ -131,8 +131,11 @@ fn write_toolchain(target_dir: &Path, id: &str) {
         return;
     }
     let path = toolchain_path(target_dir);
-    if let Some(dir) = path.parent() {
-        let _ = fs::create_dir_all(dir);
+    if let Some(dir) = path.parent()
+        && let Err(e) = fs::create_dir_all(dir)
+    {
+        eprintln!("cargo-compact: could not create {}: {e}", dir.display());
+        return;
     }
     if let Err(e) = fs::write(&path, id) {
         eprintln!("cargo-compact: could not record toolchain: {e}");

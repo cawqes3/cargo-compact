@@ -597,7 +597,9 @@ fn large_files_stream_and_roundtrip_without_a_spool_leak() {
     let d = scratch("stream");
     // Force the streaming branch with a tiny threshold so the test does not
     // have to write 24 MiB.
-    // SAFETY-free: the env var is read at pack time inside this process.
+    // SAFETY: this test sets and clears its own variable while no other thread
+    // of this process touches it; the assertion below only exercises the pack
+    // path synchronously before the value is removed again.
     unsafe { std::env::set_var("CARGO_COMPACT_LARGE_BYTES", "1024") };
 
     let body: Vec<u8> = (0..8192u32)
@@ -619,6 +621,7 @@ fn large_files_stream_and_roundtrip_without_a_spool_leak() {
     let out = d.join("restored");
     extract_all(&arch, &out, false).unwrap();
     assert_eq!(fs::read(out.join("big.bin")).unwrap(), body);
+    // SAFETY: paired with the `set_var` above, still on the test's own thread.
     unsafe { std::env::remove_var("CARGO_COMPACT_LARGE_BYTES") };
     let _ = fs::remove_dir_all(&d);
 }
