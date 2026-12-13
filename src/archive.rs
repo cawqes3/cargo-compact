@@ -261,15 +261,7 @@ pub fn pack_dir(
     // footer alone would accept an archive whose header or index is unreadable
     // and then keep that broken header, so a repack could report success while
     // `unpack` still rejects the result.
-    let mut old_entries = Vec::new();
-    let mut old_file = None;
-    if let Some(prev) = previous
-        && let Ok(entries) = read_index(prev)
-        && let Ok(file) = File::open(prev)
-    {
-        old_entries = entries;
-        old_file = Some(file);
-    }
+    let (mut old_entries, old_file) = load_previous(previous);
     old_entries.sort_unstable_by(|a, b| a.path.as_str().cmp(b.path.as_str()));
 
     let files = walk(root);
@@ -649,6 +641,23 @@ impl<'a> Sink<'a> {
 
 /// Where new frames may be appended, if the previous archive is the same file
 /// whose index was decoded. Anything else would make the offsets meaningless.
+/// Read the previous archive, if there is one and it is intact.
+///
+/// One validated read decides everything that follows: which frames are
+/// reusable, where new frames may be appended, and whether appending is safe at
+/// all. Deciding append eligibility from the footer alone would accept an
+/// archive whose header or index is unreadable and then keep that broken
+/// header, so a repack could report success while `unpack` still rejects it.
+fn load_previous(previous: Option<&Path>) -> (Vec<Entry>, Option<File>) {
+    let Some(prev) = previous else {
+        return (Vec::new(), None);
+    };
+    match (read_index(prev), File::open(prev)) {
+        (Ok(entries), Ok(file)) => (entries, Some(file)),
+        _ => (Vec::new(), None),
+    }
+}
+
 fn append_start(archive: &Path, previous: Option<&Path>) -> Option<u64> {
     if previous? != archive {
         return None;
