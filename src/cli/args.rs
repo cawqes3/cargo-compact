@@ -12,9 +12,7 @@ pub struct Args {
     pub level: Option<Level>,
     pub threads: Option<u32>,
     pub idle: Option<u64>,
-    /// Wait for this pid to exit before acting. A build script runs *inside* a
-    /// build, so deleting then removes artifacts cargo is still using. Waiting
-    /// for the parent cargo to exit is the only safe moment to reclaim.
+    /// Block until this pid exits; safe moment after a build script.
     pub wait_pid: Option<u32>,
 }
 
