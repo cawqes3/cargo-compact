@@ -101,6 +101,29 @@ To turn it off permanently, depend on the crate without default features:
 cargo-compact = { version = "0.1", default-features = false }
 ```
 
+## What happens to `target/` during a normal session
+
+With the shim in place (a `cargo` on `PATH` that points at this binary), the
+tree does not stay on disk:
+
+1. `cargo build` runs normally and writes an ordinary `target/`.
+2. After cargo exits successfully, a detached daemon packs the tree and then
+   deletes it. Only the archive remains.
+3. The next `cargo build` restores the archive first, so rustc still sees every
+   artifact at the path it expects.
+
+That is why a build can appear to "lose" its `target/` mid-session: it was
+reclaimed, and the next build puts it back. The tree is never deleted unless
+the archive has been decoded and hash-checked against it, and every archive is
+named after its target directory (`target.ccar`, `target2.ccar`), so two
+target dirs in one project cannot clobber each other.
+
+If a build is in progress when the daemon starts, the pack refuses to swap:
+coverage is re-walked after archiving, and a file that appeared or changed in
+the meantime keeps `target/` in place. A pack that fails any check leaves the
+tree exactly as it was.
+
+
 For command-line use, add an alias so the common case is one letter:
 
 ```toml
