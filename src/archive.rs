@@ -294,30 +294,7 @@ pub fn pack_dir(
         });
     }
 
-    // Appending in place is what makes a one-file change cheap: a reused frame
-    // stays at its current offset and is never copied, so a repack writes only
-    // the frames that changed plus the index.
-    //
-    // Appending never reclaims superseded frames, so a tree that is rebuilt
-    // repeatedly grows the archive without bound — six rebuilds of one 4 MB
-    // artifact produced a 24 MB archive. When dead bytes dominate, fall back to
-    // a full rebuild, which copies only the live frames into a fresh file.
-    let mut appending = if old_file.is_some() {
-        append_start(archive, previous)
-    } else {
-        None
-    };
-    if let Some(at) = appending {
-        let dead = dead_bytes(archive, &old_entries);
-        // Rebuild once an eighth of the body is unreachable. At a quarter, a
-        // tree rebuilt repeatedly grew 33 -> 43 -> 50 -> 60 MB in four cycles,
-        // because each cycle appended fresh frames for the changed files while
-        // the threshold left the superseded ones in place. Rebuilding costs one
-        // pass over the live frames; leaving 25% garbage costs every store.
-        if dead * 8 > at {
-            appending = None;
-        }
-    }
+    let appending = append_point(archive, previous, &old_entries, old_file.is_some());
     let mut sink = Sink::open(archive, appending, old_file.as_ref())?;
 
     let mut stats = PackStats::default();
@@ -668,6 +645,36 @@ fn load_previous(previous: Option<&Path>) -> (Vec<Entry>, Option<File>) {
         (Ok(entries), Ok(file)) => (entries, Some(file)),
         _ => (Vec::new(), None),
     }
+}
+
+/// Where new frames may start, or `None` to rebuild from scratch.
+///
+/// Appending in place is what makes a one-file change cheap: a reused frame
+/// stays at its current offset and is never copied, so a repack writes only the
+/// frames that changed plus the index.
+///
+/// Appending never reclaims superseded frames, so a tree rebuilt repeatedly
+/// grows the archive without bound — six rebuilds of one 4 MB artifact produced
+/// a 24 MB archive. Past the dead-byte threshold, rebuild instead: one pass over
+/// the live frames, versus carrying the garbage through every later store.
+fn append_point(
+    archive: &Path,
+    previous: Option<&Path>,
+    old_entries: &[Entry],
+    have_old_file: bool,
+) -> Option<u64> {
+    if !have_old_file {
+        return None;
+    }
+    let at = append_start(archive, previous)?;
+    // Rebuild once an eighth of the body is unreachable. At a quarter, a tree
+    // rebuilt repeatedly grew 33 -> 43 -> 50 -> 60 MB in four cycles, because
+    // each cycle appended fresh frames for the changed files while the
+    // threshold left the superseded ones in place.
+    if dead_bytes(archive, old_entries) * 8 > at {
+        return None;
+    }
+    Some(at)
 }
 
 fn append_start(archive: &Path, previous: Option<&Path>) -> Option<u64> {
