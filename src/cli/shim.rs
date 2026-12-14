@@ -59,7 +59,7 @@ pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
             | "rustc"
             | "miri"
     ) {
-        return exec(&cargo, &rest, None, false);
+        return exec(&cargo, &rest, None, false, None);
     }
     let requested = rest
         .iter()
@@ -72,10 +72,11 @@ pub fn shim(rest: impl Iterator<Item = String>) -> ExitCode {
                     .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
         });
     let target = target_dir_for(&cargo, &rest);
+    let active = target.as_deref().and_then(|t| acquire_active_guard(t).ok());
     if let Some(t) = target.as_deref() {
         restore_if_needed(t, requested, &rest);
     }
-    exec(&cargo, &rest, target.as_deref(), true)
+    exec(&cargo, &rest, target.as_deref(), true, active)
 }
 
 fn real_cargo() -> std::io::Result<PathBuf> {
@@ -256,7 +257,13 @@ fn dir_has_entries(dir: &Path) -> bool {
         .unwrap_or(false)
 }
 
-fn exec(cargo: &Path, rest: &[String], target: Option<&Path>, reclaim: bool) -> ExitCode {
+fn exec(
+    cargo: &Path,
+    rest: &[String],
+    target: Option<&Path>,
+    reclaim: bool,
+    active: Option<ActiveGuard>,
+) -> ExitCode {
     let mut cmd = Command::new(cargo);
     cmd.args(rest);
     cmd.env(REAL_CARGO, cargo);
@@ -268,6 +275,7 @@ fn exec(cargo: &Path, rest: &[String], target: Option<&Path>, reclaim: bool) -> 
             return ExitCode::from(CANT_EXEC);
         }
     };
+    drop(active);
     if reclaim
         && let Some(t) = target
         && t.is_dir()
@@ -278,6 +286,13 @@ fn exec(cargo: &Path, rest: &[String], target: Option<&Path>, reclaim: bool) -> 
     ExitCode::from(status.code().unwrap_or(1).clamp(0, EXIT_CLAMP) as u8)
 }
 
+fn spawn_idle_secs() -> u64 {
+    std::env::var("CARGO_COMPACT_IDLE")
+        .ok()
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap_or(0)
+}
+
 fn spawn_reclaim(t: &Path) {
     if disabled() || std::env::var_os("CARGO_COMPACT_NO_RECLAIM").is_some() {
         return;
@@ -285,8 +300,9 @@ fn spawn_reclaim(t: &Path) {
     let Ok(exe) = std::env::current_exe() else {
         return;
     };
+    let idle = spawn_idle_secs().to_string();
     let mut cmd = Command::new(exe);
-    cmd.args(["daemon", "--detach", "--idle", "0", "--swap"]);
+    cmd.args(["daemon", "--detach", "--idle", &idle, "--swap"]);
     if store::shared_enabled() {
         cmd.arg("--shared");
     }

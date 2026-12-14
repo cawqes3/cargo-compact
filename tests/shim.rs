@@ -207,3 +207,40 @@ fn shim_recursion_guard_stops_at_max_depth() {
         "expected recursion message, got: {stderr}"
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn shim_respects_cargo_compact_idle_env() {
+    let (d, _g) = scratch("idle-env");
+    let fake_cargo = write_fake_cargo(&d);
+    let target = d.join("target");
+    let dep = target.join("debug/deps/libidle.rlib");
+    fs::create_dir_all(dep.parent().unwrap()).unwrap();
+    fs::write(&dep, b"idle-test").unwrap();
+
+    let out = shim_cmd(&d)
+        .args(["run", "build"])
+        .env("CARGO_COMPACT_REAL_CARGO", &fake_cargo)
+        .env("FAKE_MANIFEST", d.join("Cargo.toml"))
+        .env("CARGO_COMPACT_IDLE", "2")
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "shim failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    // Must NOT delete target/ immediately while inside the 2s idle grace window.
+    std::thread::sleep(Duration::from_millis(300));
+    assert!(
+        target.is_dir(),
+        "target/ was reclaimed before CARGO_COMPACT_IDLE elapsed"
+    );
+
+    assert!(
+        wait_until(Duration::from_secs(8), || {
+            !target.exists() && archive_path(&target).is_file()
+        }),
+        "target/ was not reclaimed after CARGO_COMPACT_IDLE elapsed"
+    );
+}

@@ -185,6 +185,14 @@ pub(crate) fn read_index_with_magic(archive: &Path, magic: &[u8; 8]) -> io::Resu
 /// independent, so the work is split across `threads`; each worker opens its own
 /// handle and holds one chunk at a time, so peak memory stays flat.
 pub fn verify_archive(archive: &Path, threads: u32) -> io::Result<()> {
+    verify_archive_with_probe(archive, threads, None)
+}
+
+pub(crate) fn verify_archive_with_probe(
+    archive: &Path,
+    threads: u32,
+    probe: Option<&crate::lockfile::ActiveProbe>,
+) -> io::Result<()> {
     let files: Vec<Entry> = read_index(archive)?
         .into_iter()
         .filter(|e| !e.is_dir())
@@ -198,7 +206,7 @@ pub fn verify_archive(archive: &Path, threads: u32) -> io::Result<()> {
     let failure: Mutex<Option<io::Error>> = Mutex::new(None);
     std::thread::scope(|s| {
         for _ in 0..workers {
-            s.spawn(|| verify_worker(archive, &files, &next, &failure));
+            s.spawn(|| verify_worker(archive, &files, &next, &failure, probe));
         }
     });
     match failure.into_inner().unwrap_or_else(|p| p.into_inner()) {
@@ -216,6 +224,7 @@ fn verify_worker(
     files: &[Entry],
     next: &AtomicUsize,
     failure: &Mutex<Option<io::Error>>,
+    probe: Option<&crate::lockfile::ActiveProbe>,
 ) {
     let record = |e: io::Error| {
         failure
@@ -232,6 +241,12 @@ fn verify_worker(
         // One failure is enough to reject the archive; the rest stop early.
         if failure.lock().unwrap_or_else(|p| p.into_inner()).is_some() {
             return;
+        }
+        if probe.is_some_and(|p| p.is_active()) {
+            return record(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled: build active on target/",
+            ));
         }
         let i = next.fetch_add(1, Ordering::Relaxed);
         if i >= files.len() {
@@ -312,6 +327,17 @@ pub fn pack_dir(
     threads: u32,
     previous: Option<&Path>,
 ) -> io::Result<Packed> {
+    pack_dir_with_probe(root, archive, level, threads, previous, None)
+}
+
+pub(crate) fn pack_dir_with_probe(
+    root: &Path,
+    archive: &Path,
+    level: Level,
+    threads: u32,
+    previous: Option<&Path>,
+    probe: Option<&crate::lockfile::ActiveProbe>,
+) -> io::Result<Packed> {
     // One validated read of the previous archive decides everything that
     // follows: which frames are reusable, where new frames may be appended, and
     // whether appending is safe at all. Deciding append eligibility from the
@@ -373,6 +399,12 @@ pub fn pack_dir(
     let sizes = batch_sizes(&decisions);
     let mut decisions = decisions.into_iter();
     for n in sizes {
+        if probe.is_some_and(|p| p.is_active()) {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled: build active on target/",
+            ));
+        }
         let batch: Vec<Plan> = decisions.by_ref().take(n).collect();
         let mut frames = compress_many(&batch, level, threads)?;
         for plan in batch {

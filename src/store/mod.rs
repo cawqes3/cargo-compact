@@ -6,10 +6,12 @@
 //! dependency artifacts are compressed once and shared on disk.
 
 pub mod gc;
+pub mod locks;
 pub mod pack;
 pub mod unpack;
 
 pub use gc::{GcStats, gc_store};
+pub use locks::max_packers;
 pub use pack::pack_shared;
 pub use unpack::unpack_shared;
 

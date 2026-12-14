@@ -3,6 +3,11 @@
 use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::Path;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
+
+const PROBE_INTERVAL: Duration = Duration::from_millis(20);
 
 /// Archive/tree I/O lock: `File::try_lock` succeeds only if no other process
 /// holds it, and the kernel drops the lock when the holder exits.
@@ -106,4 +111,86 @@ impl TryLockOwned for File {
 /// leftover file is already unlocked and costs nothing — `walk` skips it.
 pub struct Lock {
     _file: File,
+}
+
+/// Shared OS lock held while a `cargo` build or restore is active on `target_dir`.
+/// Dropping it releases the shared lock; running background packs poll this via
+/// [`ActiveProbe`] and yield cleanly with `ErrorKind::Interrupted`.
+pub struct ActiveGuard {
+    _file: File,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let _ = self._file.unlock();
+    }
+}
+
+/// Acquire the shared active-build signal lock for `target_dir`.
+pub fn acquire_active_guard(target_dir: &Path) -> io::Result<ActiveGuard> {
+    let abs = crate::paths::absolute(target_dir)?;
+    let file = open_lock_at(&crate::packer::active_lock_path(&abs))?;
+    file.lock_shared()?;
+    Ok(ActiveGuard { _file: file })
+}
+
+/// Throttled non-blocking probe for whether an [`ActiveGuard`] is currently held.
+///
+/// Wraps the lock file handle in a mutex so multi-threaded pack workers do not
+/// contend on `try_lock()` against each other and falsely trip cancellation.
+pub struct ActiveProbe {
+    tripped: AtomicBool,
+    state: Mutex<(File, Instant)>,
+}
+
+impl ActiveProbe {
+    /// Open a probe for `target_dir` with no initial throttle delay.
+    pub fn open(target_dir: &Path) -> io::Result<Self> {
+        let abs = crate::paths::absolute(target_dir)?;
+        let file = open_lock_at(&crate::packer::active_lock_path(&abs))?;
+        let past = Instant::now() - Duration::from_secs(1);
+        Ok(Self {
+            tripped: AtomicBool::new(false),
+            state: Mutex::new((file, past)),
+        })
+    }
+
+    /// Return `true` if an active build/restore holds [`ActiveGuard`],
+    /// throttling OS probes to at most once every 20 ms.
+    pub fn is_active(&self) -> bool {
+        self.check(true)
+    }
+
+    /// Immediately probe the OS lock without throttling (used before deleting `target/`).
+    pub fn is_active_now(&self) -> bool {
+        self.check(false)
+    }
+
+    fn check(&self, throttle: bool) -> bool {
+        if self.tripped.load(Ordering::Relaxed) {
+            return true;
+        }
+        let Ok(mut guard) = self.state.lock() else {
+            return false;
+        };
+        if self.tripped.load(Ordering::Relaxed) {
+            return true;
+        }
+        let now = Instant::now();
+        if throttle && now.saturating_duration_since(guard.1) < PROBE_INTERVAL {
+            return false;
+        }
+        guard.1 = now;
+        match guard.0.try_lock() {
+            Ok(()) => {
+                let _ = guard.0.unlock();
+                false
+            }
+            Err(TryLockError::WouldBlock) => {
+                self.tripped.store(true, Ordering::Relaxed);
+                true
+            }
+            Err(TryLockError::Error(_)) => false,
+        }
+    }
 }

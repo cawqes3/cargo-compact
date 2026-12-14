@@ -23,6 +23,7 @@ pub fn unpack_shared(
     threads: u32,
     on_start: impl FnOnce(RestorePlan),
 ) -> io::Result<RestorePlan> {
+    let _store_read = super::locks::acquire_store_read_lock(store)?;
     let idx = index_path(target_dir);
     let entries = read_index_with_magic(&idx, format::CAS_MAGIC)?;
     let mut todo: Vec<(Entry, PathBuf)> = Vec::new();

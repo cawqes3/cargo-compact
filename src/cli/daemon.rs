@@ -116,8 +116,14 @@ fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
     } else {
         pack(t, level, threads, f.swap()).map(|_| ())
     };
-    if let Err(e) = res {
-        eprintln!("cargo-compact: pack failed: {e}");
+    match res {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {
+            if !f.quiet() {
+                eprintln!("cargo-compact: pack yielded to active build");
+            }
+        }
+        Err(e) => eprintln!("cargo-compact: pack failed: {e}"),
     }
 }
 

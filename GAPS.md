@@ -1,5 +1,18 @@
 # Gaps
 
+## v0.3.0 Stress-Hardening TODOs (100k LOC × 10 worktrees)
+- [x] Incremental CAS verification (verify newly written blobs only; stat-check cached blobs) & remove per-blob `sync_all()` stall
+- [x] Cooperative build-active cancellation (OS shared-lock `.active` signal) + configurable shim reclaim delay (`CARGO_COMPACT_IDLE`)
+- [x] Store-level pack concurrency semaphore (`CARGO_COMPACT_MAX_PACKERS`, default 2) to prevent 10-way thread storms
+- [x] Store-level RW lock protecting `gc_store` against concurrent `pack_shared`/`unpack_shared`
+
+Verified via `./scripts/stress_bench.sh` on real NVMe `btrfs` (`10` worktrees × `1,322` files / `182.0 MiB` each = `1,820.3 MiB`, `level=3`, `threads=4`, before `v0.2.0` -> after `v0.3.0`):
+- Cold shared pack (`wt0`, `--shared --swap`): `1.26 s` (`12.2 MiB` RSS) -> `0.15 s` (`12.7 MiB` RSS) (**8.4× faster**)
+- Warm 1-file incremental pack (`wt0`): `0.11 s` (`7.8 MiB` RSS) -> `0.06 s` (`6.4 MiB` RSS) (**1.8× faster**)
+- 10-way parallel herd (`--shared --swap`): `3.68 s` (`12.3 MiB` max RSS) -> `1.57 s` (`12.6 MiB` max RSS, `161.8 MiB` store) (**2.3× faster**)
+- Shim interrupt mid-pack (`--level 14` warm tree): `1.21 s` (`WIPED`/`stalled`) -> `0.12 s`, `target intact (PASS)` (**10× faster**)
+- Concurrent `gc` + 4-way `pack_shared`: `FAIL(cmp wt2)` -> `PASS`
+
 ## [ ] FUSE / virtual filesystem layer is not implemented
 `rustc` and `cargo` still write real files into `target/` during a compile; `pack --swap` reclaims `target/` at rest between builds and `unpack` restores it beforehand. True zero-extraction access would need FUSE/squashfuse. Tracked as future work.
 

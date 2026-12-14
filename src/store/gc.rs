@@ -36,6 +36,10 @@ impl GcStats {
 
 /// Remove unreferenced blobs and stale refs from `store`.
 pub fn gc_store(store: &Path, dry_run: bool) -> io::Result<GcStats> {
+    if !store.exists() {
+        return Ok(GcStats::default());
+    }
+    let _store_write = super::locks::acquire_store_write_lock(store)?;
     let mut stats = GcStats::default();
     let live = collect_live_blobs(&store.join("refs"), dry_run, &mut stats)?;
     sweep_blobs(&store.join("blobs"), &live, dry_run, &mut stats)?;

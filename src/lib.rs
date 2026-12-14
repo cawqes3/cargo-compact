@@ -24,12 +24,13 @@ pub use extract::{RestorePlan, extract_all, extract_all_with_progress, extract_f
 pub use hook::autostart;
 pub use level::Level;
 pub use lockfile::{
-    Lock, acquire_daemon_lock, acquire_lock, acquire_write, acquire_write_or_skip,
-    acquire_write_or_skip_with,
+    ActiveGuard, ActiveProbe, Lock, acquire_active_guard, acquire_daemon_lock, acquire_lock,
+    acquire_write, acquire_write_or_skip, acquire_write_or_skip_with,
 };
 pub use packer::{
-    ARCHIVE_DIR, ARCHIVE_NAME, archive_path, daemon_lock_path, has_archive, index_path, lock_path,
-    log_path, pack, store_pointer_path, toolchain_matches, unpack, unpack_with_hints,
+    ARCHIVE_DIR, ARCHIVE_NAME, active_lock_path, archive_path, daemon_lock_path, has_archive,
+    index_path, lock_path, log_path, pack, store_pointer_path, toolchain_matches, unpack,
+    unpack_with_hints,
 };
 pub use paths::{default_threads, find_target_dir, idle_for, profile_dir};
 pub use sweep::{lock_names, normalize_crate_name, sweep};

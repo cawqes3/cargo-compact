@@ -219,3 +219,33 @@ fn has_entry(archive: &Path, rel: &str) -> bool {
         .map(|entries| entries.iter().any(|e| e.path == rel))
         .unwrap_or(false)
 }
+
+#[test]
+fn active_guard_interrupts_pack_without_deleting_target() {
+    let (d, _g) = scratch("active-guard");
+    let target = d.join("target");
+    let store = d.join("store");
+    let file = target.join("debug/deps/keep.rlib");
+    fs::write(&file, b"keep-me").unwrap();
+
+    let guard = cargo_compact::acquire_active_guard(&target).unwrap();
+    let e1 = cargo_compact::pack(&target, cargo_compact::Level::new(1), 1, true).unwrap_err();
+    assert_eq!(e1.kind(), std::io::ErrorKind::Interrupted);
+    assert!(
+        file.is_file(),
+        "local pack must keep target/ when interrupted"
+    );
+
+    let e2 =
+        cargo_compact::store::pack_shared(&target, &store, cargo_compact::Level::new(1), 1, true)
+            .unwrap_err();
+    assert_eq!(e2.kind(), std::io::ErrorKind::Interrupted);
+    assert!(
+        file.is_file(),
+        "shared pack must keep target/ when interrupted"
+    );
+    drop(guard);
+
+    cargo_compact::pack(&target, cargo_compact::Level::new(1), 1, true).unwrap();
+    assert!(!target.exists());
+}

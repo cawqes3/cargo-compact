@@ -128,3 +128,84 @@ fn unpack_already_current_uses_mtime_fast_path_and_streaming_hash() {
     assert_eq!(fs::read(&file_b).unwrap(), b"second");
     let _ = pack_dir;
 }
+
+#[test]
+fn concurrent_gc_and_pack_shared_preserve_all_blobs() {
+    let (d, _g) = scratch("concur-gc");
+    let store = d.join("store");
+    let shared_bytes: Vec<u8> = (0..32768u32).map(|i| (i % 197) as u8).collect();
+
+    let mut targets = Vec::new();
+    for i in 0..4 {
+        let t = d.join(format!("wt_{i}/target"));
+        fs::create_dir_all(t.join("debug/deps")).unwrap();
+        fs::write(t.join("debug/deps/libshared.rlib"), &shared_bytes).unwrap();
+        fs::write(t.join("debug/deps/libu.rlib"), format!("unique-{i}")).unwrap();
+        targets.push(t);
+    }
+
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let gc_stop = std::sync::Arc::clone(&stop);
+    let gc_store_dir = store.clone();
+    let gc_thread = std::thread::spawn(move || {
+        while !gc_stop.load(std::sync::atomic::Ordering::Relaxed) {
+            gc_store(&gc_store_dir, false).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    });
+
+    std::thread::scope(|s| {
+        for t in &targets {
+            let st = store.clone();
+            s.spawn(move || {
+                pack_shared(t, &st, Level::new(3), 2, true).unwrap();
+            });
+        }
+    });
+    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    gc_thread.join().unwrap();
+
+    for (i, t) in targets.iter().enumerate() {
+        assert!(!t.exists(), "target should be swapped out");
+        assert_eq!(unpack(t).unwrap(), 2);
+        assert_eq!(
+            fs::read(t.join("debug/deps/libshared.rlib")).unwrap(),
+            shared_bytes
+        );
+        assert_eq!(
+            fs::read_to_string(t.join("debug/deps/libu.rlib")).unwrap(),
+            format!("unique-{i}")
+        );
+    }
+}
+
+#[test]
+fn shared_pack_with_max_packers_one_cli_succeeds() {
+    let (d, _g) = scratch("maxpack1");
+    let bin = env!("CARGO_BIN_EXE_cargo-compact");
+    let store = d.join("store");
+    let ta = d.join("wt_a/target");
+    let tb = d.join("wt_b/target");
+    fs::create_dir_all(ta.join("debug/deps")).unwrap();
+    fs::create_dir_all(tb.join("debug/deps")).unwrap();
+    fs::write(ta.join("debug/deps/a.rlib"), b"alpha").unwrap();
+    fs::write(tb.join("debug/deps/b.rlib"), b"beta").unwrap();
+
+    let mut children = Vec::new();
+    for t in [&ta, &tb] {
+        let child = std::process::Command::new(bin)
+            .args(["pack", "--shared", "--swap", "--target-dir"])
+            .arg(t)
+            .env("CARGO_COMPACT_STORE", &store)
+            .env("CARGO_COMPACT_MAX_PACKERS", "1")
+            .spawn()
+            .unwrap();
+        children.push(child);
+    }
+    for mut c in children {
+        assert!(c.wait().unwrap().success());
+    }
+    assert!(!ta.exists() && !tb.exists());
+    assert_eq!(unpack(&ta).unwrap(), 1);
+    assert_eq!(unpack(&tb).unwrap(), 1);
+}

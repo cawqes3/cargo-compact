@@ -36,6 +36,13 @@ FLAGS:
   --watch            (daemon) keep watching instead of one-shot
   --quiet            suppress human output
   -h, --help
+
+ENV:
+  CARGO_COMPACT_SHARED=1         enable shared CAS blob store for shim/daemon
+  CARGO_COMPACT_STORE=<dir>      shared store root (default OS cache dir)
+  CARGO_COMPACT_IDLE=<secs>      shim background reclaim delay (default 0)
+  CARGO_COMPACT_MAX_PACKERS=<n>  max concurrent shared-store packers (default 2, 1..16)
+  CARGO_COMPACT_DISABLE=1        bypass shim, restore, and build.rs hook
 ";
 
 fn main() -> ExitCode {

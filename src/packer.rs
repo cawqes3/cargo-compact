@@ -68,6 +68,11 @@ pub fn log_path(target_dir: &Path) -> PathBuf {
     sidecar_path(target_dir, "log")
 }
 
+/// Shared/exclusive advisory lock signalling that a build or restore is active on `target_dir`.
+pub fn active_lock_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "active")
+}
+
 /// Sidecar next to the archive: `<archive dir>/<target dir>.toolchain`.
 fn toolchain_path(target_dir: &Path) -> PathBuf {
     sidecar_path(target_dir, "toolchain")
@@ -187,6 +192,13 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
             "target dir missing",
         ));
     }
+    let probe = crate::lockfile::ActiveProbe::open(target_dir)?;
+    if probe.is_active_now() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            "cancelled: build active on target/",
+        ));
+    }
     let out = archive_path(target_dir);
     ensure_archive_dir(&out)?;
     let previous = out.is_file().then(|| out.clone());
@@ -209,7 +221,14 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
     // The idle path reads the previous archive and writes nothing, so there is
     // nothing to publish. Its stats describe what the archive already holds, so
     // a `--swap` still sees a complete, proven-recoverable tree.
-    let packed = pack_staged(target_dir, &writing, level, threads, previous.as_deref())?;
+    let packed = pack_staged(
+        target_dir,
+        &writing,
+        level,
+        threads,
+        previous.as_deref(),
+        Some(&probe),
+    )?;
     if previous.is_none() && packed.wrote() {
         reject_empty(&staged, packed.stats())?;
         publish(&staged, &out)?;
@@ -218,7 +237,13 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
     record_toolchain(target_dir);
     if swap {
         refuse_incomplete(&stats)?;
-        prove_recoverable(target_dir, &out, threads)?;
+        prove_recoverable(target_dir, &out, threads, Some(&probe))?;
+        if probe.is_active_now() {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "cancelled: build active on target/",
+            ));
+        }
         delete_tree(target_dir)?;
     }
     Ok(stats)
@@ -260,9 +285,16 @@ fn pack_staged(
     level: Level,
     threads: u32,
     previous: Option<&Path>,
+    probe: Option<&crate::lockfile::ActiveProbe>,
 ) -> io::Result<Packed> {
-    match archive::pack_dir(target_dir, writing, level, threads, previous) {
+    match archive::pack_dir_with_probe(target_dir, writing, level, threads, previous, probe) {
         Ok(s) => Ok(s),
+        Err(e) if e.kind() == io::ErrorKind::Interrupted => {
+            if previous != Some(writing) {
+                remove_if_present(writing);
+            }
+            Err(e)
+        }
         Err(e) => {
             if previous != Some(writing) {
                 remove_if_present(writing);
@@ -316,7 +348,12 @@ pub(crate) fn record_toolchain(target_dir: &Path) {
 /// Three separate questions, all answered before the only copy is renamed:
 /// is the index well-formed, do the frames actually decode, and is the live
 /// tree still exactly what was packed. Any "no" keeps `target/`.
-fn prove_recoverable(target_dir: &Path, out: &Path, threads: u32) -> io::Result<()> {
+fn prove_recoverable(
+    target_dir: &Path,
+    out: &Path,
+    threads: u32,
+    probe: Option<&crate::lockfile::ActiveProbe>,
+) -> io::Result<()> {
     let entries = archive::read_index(out)
         .map_err(|e| io::Error::other(format!("archive is unreadable ({e}); target/ kept")))?;
     let len = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
@@ -336,10 +373,14 @@ fn prove_recoverable(target_dir: &Path, out: &Path, threads: u32) -> io::Result<
     // In-bounds spans only prove the index is self-consistent. A frame damaged
     // without changing its length still passes that check, and this is the last
     // moment the source bytes exist to compare against.
-    archive::verify_archive(out, threads).map_err(|e| {
-        io::Error::other(format!(
-            "archive does not decode ({e}); target/ kept, archive written"
-        ))
+    archive::verify_archive_with_probe(out, threads, probe).map_err(|e| {
+        if e.kind() == io::ErrorKind::Interrupted {
+            e
+        } else {
+            io::Error::other(format!(
+                "archive does not decode ({e}); target/ kept, archive written"
+            ))
+        }
     })?;
     // The pack lock is advisory and cargo never takes it, so a build can still
     // be writing into the tree. Anything that appeared or changed after the walk
@@ -405,6 +446,9 @@ pub fn unpack_with_hints(
         ));
     }
     let use_shared = should_use_shared(&idx, &archive);
+    // Signal active build/restore before waiting on the pack lock so any running
+    // background pack yields cooperatively instead of making restore wait.
+    let _active = crate::lockfile::acquire_active_guard(target_dir).ok();
     let _write = match crate::lockfile::acquire_write_or_skip_with(target_dir, on_wait)? {
         Some(lock) => lock,
         None => {
