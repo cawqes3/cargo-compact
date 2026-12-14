@@ -34,12 +34,12 @@ pub fn run(cmd: &str, t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode 
 }
 
 /// If the requested profile is absent, fall back to another that has either a
-/// live dir or an archive. Post-`--swap` there is only an archive, so both count.
+/// live dir or an archive. Post-`--swap` there is only an archive, so both
+/// count. One archive covers every profile inside a target dir, so the archive
+/// alone does not tell which profile it holds; it keeps the requested name from
+/// falling back to a profile that is not present at all.
 pub fn resolve_profile(t: &Path, requested: &str) -> String {
-    let present = |name: &str| {
-        let dir = profile_dir(name);
-        t.join(dir).is_dir() || t.join(format!("{dir}.tar.zst")).is_file()
-    };
+    let present = |name: &str| t.join(profile_dir(name)).is_dir() || archive_path(t).is_file();
     if present(requested) {
         return requested.to_string();
     }
@@ -71,6 +71,17 @@ fn report(rep: &Report, f: &Flags) {
 }
 
 fn sweep_cmd(t: &Path, profile: &str, f: &Flags) -> ExitCode {
+    // Sweep deletes from the same tree the packer archives. Without the lock a
+    // standalone sweep can remove an artifact while a pack is reading it, which
+    // fails the pack after it has already compressed most of the tree. The
+    // daemon calls both under one lock already; this is the manual path.
+    let _lock = match acquire_lock(t) {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("cargo-compact: busy ({e})");
+            return ExitCode::from(75);
+        }
+    };
     report(&sweep(t, profile, f.dry_run()), f);
     ExitCode::SUCCESS
 }
@@ -132,11 +143,15 @@ fn unpack_cmd(t: &Path, _profile: &str, f: &Flags) -> ExitCode {
         // a successful unpack look like it did nothing.
         Ok(files) => {
             if !f.quiet() && !f.json() {
-                println!(
-                    "unpacked {} -> {} ({files} files)",
-                    archive.display(),
-                    t.display()
-                );
+                // `unpack` skips files that are already current, so a tree that
+                // was never deleted reports zero. Saying "0 files" reads as a
+                // failure; what is true is that every file was already there.
+                let what = if files == 0 {
+                    "already current".to_string()
+                } else {
+                    format!("{files} files")
+                };
+                println!("unpacked {} -> {} ({what})", archive.display(), t.display());
             }
             ExitCode::SUCCESS
         }
@@ -191,6 +206,9 @@ fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
     if f.detach() {
         return detach(t, profile, a, idle, f);
     }
+    // Refuse a second daemon for the same tree. This lock is held for the
+    // daemon's whole life, including the waits below, so it also keeps two
+    // daemons from queueing up behind one another.
     let _lock = match acquire_lock(t) {
         Ok(l) => l,
         Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {

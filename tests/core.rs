@@ -171,6 +171,103 @@ fn sibling_target_directories_get_separate_archives() {
     let _ = fs::remove_dir_all(&root);
 }
 
+/// A restore must not start while another holder is working.
+///
+/// Restore writes the tree, so it can neither run alongside a pack (which
+/// appends in place, leaving a torn footer at the end of the file until it
+/// commits) nor alongside another restore (both truncate the same files).
+/// These are two threads, not two processes, so `flock` is exercised on the
+/// same fd table.
+#[test]
+fn a_reader_waits_for_a_writer_holding_the_lock() {
+    let root = std::env::temp_dir().join(format!("cc-lockwait-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    fs::create_dir_all(root.join("target")).unwrap();
+    let target = root.join("target");
+
+    let held = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let acquired = held.clone();
+    let dir = target.clone();
+    let writer = std::thread::spawn(move || {
+        let guard = acquire_lock(&dir).unwrap();
+        // Signal only after the lock is ours, so the reader starts waiting
+        // rather than racing to take it first.
+        acquired.wait();
+        std::thread::sleep(std::time::Duration::from_millis(200));
+        drop(guard);
+    });
+    held.wait();
+
+    let started = std::time::Instant::now();
+    let read = acquire_write(&target).unwrap();
+    // The writer sleeps 200 ms while holding the lock. If the reader did not
+    // wait, it lands in single-digit milliseconds and the assertion fails.
+    assert!(
+        started.elapsed() >= std::time::Duration::from_millis(150),
+        "reader took the lock while a writer held it, after {:?}",
+        started.elapsed()
+    );
+    drop(read);
+    writer.join().unwrap();
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// A repack of a nearly idle tree must extend the archive, not rebuild it.
+///
+/// The packer used to write into a staging file while telling `pack_dir` that
+/// the *real* archive was the previous one, so the two paths never matched and
+/// every repack silently copied the whole tree.
+#[test]
+fn a_repack_extends_the_archive_instead_of_rebuilding_it() {
+    let root = std::env::temp_dir().join(format!("cc-append-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let target = root.join("target");
+    fs::create_dir_all(target.join("debug/deps")).unwrap();
+    fs::write(target.join("debug/deps/big.rlib"), vec![7u8; 128 * 1024]).unwrap();
+    fs::write(target.join("debug/deps/one.rmeta"), b"one").unwrap();
+
+    let first = pack(&target, Level::new(1), 1, false).unwrap();
+    assert_eq!(first.recompressed, 2);
+    let archive = archive_path(&target);
+    let before_len = fs::metadata(&archive).unwrap().len();
+    let before = cargo_compact::archive::read_index(&archive).unwrap();
+    let big_before = before
+        .iter()
+        .find(|e| e.path.ends_with("big.rlib"))
+        .expect("index lists the big artifact");
+
+    fs::write(target.join("debug/deps/one.rmeta"), b"two").unwrap();
+    let stats = pack(&target, Level::new(1), 1, false).unwrap();
+    assert_eq!(stats.recompressed, 1, "only the changed file is compressed");
+    assert_eq!(stats.reused, 1, "the unchanged artifact reuses its frame");
+
+    let after_len = fs::metadata(&archive).unwrap().len();
+    assert!(
+        after_len < before_len + before_len / 2,
+        "archive grew from {before_len} to {after_len}; every frame was copied"
+    );
+    let after = cargo_compact::archive::read_index(&archive).unwrap();
+    let big_after = after
+        .iter()
+        .find(|e| e.path.ends_with("big.rlib"))
+        .expect("index still lists the big artifact");
+    assert_eq!(
+        (big_before.comp_off, big_before.comp_len),
+        (big_after.comp_off, big_after.comp_len),
+        "the reused frame moved, so the repack rewrote the archive"
+    );
+
+    // The archive the append produced must still be readable end to end.
+    let out = root.join("restored");
+    cargo_compact::extract::extract_all(&archive, &out, false).unwrap();
+    assert_eq!(
+        fs::read(out.join("debug/deps/big.rlib")).unwrap(),
+        vec![7u8; 128 * 1024]
+    );
+    assert_eq!(fs::read(out.join("debug/deps/one.rmeta")).unwrap(), b"two");
+    let _ = fs::remove_dir_all(&root);
+}
+
 /// A pack that finds no regular files must not destroy the archive that still
 /// holds the last good copy. `pack_dir` writes as it goes, so this used to
 /// replace a full archive with a directory-only index and only then reject it.

@@ -258,6 +258,40 @@ fn verify_one(file: &mut File, entry: &Entry, buf: &mut [u8]) -> io::Result<()> 
     Ok(())
 }
 
+/// What a pack run did.
+///
+/// `Unchanged` is distinct from a written archive because it is the only case
+/// with no file to publish: the existing archive already describes the tree.
+#[derive(Debug)]
+pub enum Packed {
+    Wrote(PackStats),
+    Unchanged(PackStats),
+}
+
+impl Packed {
+    /// Statistics for either outcome; they describe the archive either way.
+    #[must_use]
+    pub fn stats(&self) -> &PackStats {
+        match self {
+            Packed::Wrote(s) | Packed::Unchanged(s) => s,
+        }
+    }
+
+    /// Whether a new archive was written and is waiting to be published.
+    #[must_use]
+    pub fn wrote(&self) -> bool {
+        matches!(self, Packed::Wrote(_))
+    }
+
+    /// Consume the outcome and keep its statistics.
+    #[must_use]
+    pub fn into_stats(self) -> PackStats {
+        match self {
+            Packed::Wrote(s) | Packed::Unchanged(s) => s,
+        }
+    }
+}
+
 /// Compress `root` into `archive`. When `previous` is a readable archive,
 /// unchanged files reuse their compressed bytes instead of being recompressed.
 pub fn pack_dir(
@@ -266,7 +300,7 @@ pub fn pack_dir(
     level: Level,
     threads: u32,
     previous: Option<&Path>,
-) -> io::Result<PackStats> {
+) -> io::Result<Packed> {
     // One validated read of the previous archive decides everything that
     // follows: which frames are reusable, where new frames may be appended, and
     // whether appending is safe at all. Deciding append eligibility from the
@@ -284,14 +318,27 @@ pub fn pack_dir(
         let bytes = fs::metadata(prev).map(|m| m.len()).unwrap_or(0);
         let dirs = files.iter().filter(|i| i.kind == Kind::Dir).count() as u64;
         let n = files.len() as u64 - dirs;
-        return Ok(PackStats {
+        return Ok(Packed::Unchanged(PackStats {
             files: n,
             dirs,
             reused: n,
             recompressed: 0,
             archive_bytes: bytes,
             unsupported: 0,
-        });
+        }));
+    }
+
+    // A tree with no regular files replaces nothing: the previous archive is the
+    // only copy of what used to be there, and publishing an empty index over it
+    // would lose the tree for good. Only files can be restored, so a tree of
+    // directories alone — or of symlinks, which this format cannot store — counts
+    // as empty. Refuse before the sink opens: an in-place write has already
+    // overwritten the old index by the time the emptiness is known, and the
+    // caller publishes whatever the archive now holds.
+    if old_file.is_some() && !files.iter().any(|i| i.kind == Kind::File) {
+        return Err(io::Error::other(
+            "no regular files to archive; kept the previous archive",
+        ));
     }
 
     let appending = append_point(archive, previous, &old_entries, old_file.is_some());
@@ -356,7 +403,7 @@ pub fn pack_dir(
         }
     }
     stats.archive_bytes = fs::metadata(archive).map(|m| m.len()).unwrap_or(0);
-    Ok(stats)
+    Ok(Packed::Wrote(stats))
 }
 
 /// The output archive, whether it is being created or extended in place.

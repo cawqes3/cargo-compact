@@ -4,7 +4,7 @@
 //! completely. Unchanged files reuse their compressed bytes from the previous
 //! archive, so a repack costs time proportional to what changed.
 
-use crate::archive::{self, PackStats};
+use crate::archive::{self, PackStats, Packed};
 use crate::level::Level;
 use std::fs;
 use std::io;
@@ -163,17 +163,31 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
     let out = archive_path(target_dir);
     ensure_archive_dir(&out)?;
     let previous = out.is_file().then(|| out.clone());
-    // A tree with no regular files is not a reason to throw away the only copy
-    // of what used to be there. `pack_dir` writes as it goes, so a directory-only
-    // tree would already have clobbered the previous archive by the time the
-    // emptiness is known. Write beside it and publish only once the result is
-    // known to be worth replacing: a crash or an empty pack leaves the old file
-    // untouched, and the rename itself is atomic.
+    // Writing in place is what makes a repack cheap: a frame that did not change
+    // stays where it is, and only the changed frames plus the index are written.
+    // Appending requires the path being written to be the path whose frames are
+    // reused, so a staging copy would disable it and force a full rewrite.
+    //
+    // Without a previous archive there is nothing to extend, and a half-built
+    // file at the real path would be worse than none: stage beside it and
+    // publish with a rename, which is atomic.
     let staged = out.with_extension("ccar.tmp");
-    remove_if_present(&staged);
-    let stats = pack_staged(target_dir, &staged, level, threads, previous.as_deref())?;
-    reject_empty(&staged, &stats, previous.is_some())?;
-    publish(&staged, &out)?;
+    let writing = match &previous {
+        Some(prev) => prev.clone(),
+        None => {
+            remove_if_present(&staged);
+            staged.clone()
+        }
+    };
+    // The idle path reads the previous archive and writes nothing, so there is
+    // nothing to publish. Its stats describe what the archive already holds, so
+    // a `--swap` still sees a complete, proven-recoverable tree.
+    let packed = pack_staged(target_dir, &writing, level, threads, previous.as_deref())?;
+    if previous.is_none() && packed.wrote() {
+        reject_empty(&staged, packed.stats())?;
+        publish(&staged, &out)?;
+    }
+    let stats = packed.into_stats();
     record_toolchain(target_dir);
     if swap {
         refuse_incomplete(&stats)?;
@@ -207,37 +221,41 @@ fn ensure_archive_dir(out: &Path) -> io::Result<()> {
     }
 }
 
-/// Run the pack into the staging path, mapping failures to the caller's terms.
+/// Run the pack into `writing`, mapping failures to the caller's terms.
+///
+/// Only a staged file is removed on failure. When `writing` is the archive
+/// itself (the common in-place case) the bytes there belong to the previous
+/// archive, which `pack_dir` has already restored to a readable state, and
+/// deleting them would destroy the only copy of the tree.
 fn pack_staged(
     target_dir: &Path,
-    staged: &Path,
+    writing: &Path,
     level: Level,
     threads: u32,
     previous: Option<&Path>,
-) -> io::Result<PackStats> {
-    match archive::pack_dir(target_dir, staged, level, threads, previous) {
+) -> io::Result<Packed> {
+    match archive::pack_dir(target_dir, writing, level, threads, previous) {
         Ok(s) => Ok(s),
         Err(e) => {
-            remove_if_present(staged);
+            if previous != Some(writing) {
+                remove_if_present(writing);
+            }
             Err(io::Error::other(format!("{e}; target/ kept")))
         }
     }
 }
 
-/// Refuse to publish an archive that describes nothing.
+/// Refuse to publish a fresh archive that describes nothing.
 ///
-/// A directory-only tree restores none of the files that used to be there, so
-/// the previous archive is kept instead of being replaced by an empty one.
-fn reject_empty(staged: &Path, stats: &PackStats, had_previous: bool) -> io::Result<()> {
+/// A tree with no regular files restores none of what was there, and with no
+/// previous archive to fall back on the staged file is all there is. (A repack
+/// over an existing archive rejects emptiness earlier, inside `pack_dir`, before
+/// anything is written.)
+fn reject_empty(staged: &Path, stats: &PackStats) -> io::Result<()> {
     if stats.files > 0 {
         return Ok(());
     }
     remove_if_present(staged);
-    if had_previous {
-        return Err(io::Error::other(
-            "no regular files to archive; kept the previous archive and target/",
-        ));
-    }
     Err(io::Error::other("empty archive; refusing to delete target"))
 }
 
@@ -330,6 +348,10 @@ fn delete_tree(target_dir: &Path) -> io::Result<()> {
 }
 
 /// Restore `target/` from the archive. Returns the number of files written.
+///
+/// Holds the lock exclusively for the duration. Restore both reads the archive
+/// and writes the tree, so running it alongside a pack (which appends in place)
+/// or alongside another restore corrupts what it produces.
 pub fn unpack(target_dir: &Path) -> io::Result<u64> {
     let target_dir = &crate::paths::absolute(target_dir)?;
     let archive = archive_path(target_dir);
@@ -339,6 +361,22 @@ pub fn unpack(target_dir: &Path) -> io::Result<u64> {
             format!("no archive at {}", archive.display()),
         ));
     }
+    // The lock file lives inside target/, which may not exist yet. Creating the
+    // directory first is also a precondition for restoring into it, so this is
+    // the same step either way.
     fs::create_dir_all(target_dir)?;
+    let _write = match crate::lockfile::acquire_write_or_skip(target_dir)? {
+        Some(lock) => lock,
+        // A holder is busy with something longer than a pack — the daemon waits
+        // on a build pid while locked. Restoring an archive the packer may be
+        // rewriting is not worth corrupting, and stalling the build is worse
+        // than compiling cold, so skip the restore entirely.
+        None => {
+            return Err(io::Error::new(
+                io::ErrorKind::WouldBlock,
+                "archive busy; skipping restore (next build will use it)",
+            ));
+        }
+    };
     crate::extract::extract_all(&archive, target_dir, true)
 }

@@ -28,7 +28,9 @@ fn roundtrip_preserves_contents() {
     write(&d, "sub/b.bin", &[7u8; 4096]);
     let arch = d.join("a.ccar");
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None)
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.files, 2);
     assert_eq!(stats.recompressed, 2);
 
@@ -53,7 +55,9 @@ fn unchanged_files_are_reused_not_recompressed() {
 
     pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
     // Same sizes/mtimes: the fast path should reuse both frames.
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.files, 2);
     assert_eq!(stats.reused, 2, "unchanged files were recompressed");
     assert_eq!(stats.recompressed, 0);
@@ -68,7 +72,9 @@ fn changed_content_is_recompressed() {
     pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
 
     write(&d, "f.bin", b"two");
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.recompressed, 1, "changed file must be recompressed");
 
     let out = d.join("r");
@@ -77,10 +83,61 @@ fn changed_content_is_recompressed() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A one-file change must append, not rewrite. Reused frames keep the offset
+/// they already had, so the archive grows by roughly the changed frame and the
+/// index rather than by the whole tree. Rewriting instead would copy every
+/// unchanged frame and make a repack cost the size of the tree.
+#[test]
+fn a_single_change_appends_and_keeps_old_offsets() {
+    let d = scratch("append");
+    // Big enough that the archive size difference is not lost in index noise.
+    write(&d, "big.bin", &[4u8; 64 * 1024]);
+    write(&d, "small.bin", b"first");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let before = read_index(&arch).unwrap();
+    let before_len = fs::metadata(&arch).unwrap().len();
+
+    write(&d, "small.bin", b"second");
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
+    assert_eq!(
+        stats.recompressed, 1,
+        "only the changed file is recompressed"
+    );
+    assert_eq!(stats.reused, 1, "the unchanged file must reuse its frame");
+
+    let after = read_index(&arch).unwrap();
+    let big_before = before.iter().find(|e| e.path == "big.bin").unwrap();
+    let big_after = after.iter().find(|e| e.path == "big.bin").unwrap();
+    assert_eq!(
+        (big_before.comp_off, big_before.comp_len),
+        (big_after.comp_off, big_after.comp_len),
+        "the reused frame moved, so the repack rewrote the archive"
+    );
+
+    // A rewrite would double the archive; an append adds one small frame plus
+    // the index. Half the original size is a generous ceiling for the index.
+    let after_len = fs::metadata(&arch).unwrap().len();
+    assert!(
+        after_len < before_len + before_len / 2,
+        "archive grew from {before_len} to {after_len}; that is a rewrite, not an append"
+    );
+
+    let out = d.join("r");
+    extract_all(&arch, &out, false).unwrap();
+    assert_eq!(fs::read(out.join("small.bin")).unwrap(), b"second");
+    assert_eq!(fs::read(out.join("big.bin")).unwrap(), vec![4u8; 64 * 1024]);
+    let _ = fs::remove_dir_all(&d);
+}
+
 #[test]
 fn empty_tree_is_reported_not_crashed() {
     let d = scratch("empty");
-    let stats = pack_dir(&d.join("tree"), &d.join("a.ccar"), Level::new(3), 1, None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &d.join("a.ccar"), Level::new(3), 1, None)
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.files, 0);
     let _ = fs::remove_dir_all(&d);
 }
@@ -124,7 +181,9 @@ fn touched_but_identical_file_keeps_index_offsets_valid() {
 
     // Rewrite identical bytes: same size and hash, new mtime.
     write(&d, "a.bin", &[3u8; 4096]);
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.reused, 2, "identical content must reuse frames");
 
     let after = read_index(&arch).unwrap();
@@ -169,7 +228,9 @@ fn idle_repack_leaves_archive_untouched() {
     #[cfg(unix)]
     let inode_before = before.ino();
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.reused, stats.files);
     assert_eq!(stats.recompressed, 0);
 
@@ -199,7 +260,9 @@ fn empty_directories_survive_the_roundtrip() {
     fs::create_dir_all(d.join("tree/empty")).unwrap();
     let arch = d.join("a.ccar");
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None)
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.files, 1);
     assert!(stats.dirs >= 2, "empty dirs were not recorded");
 
@@ -225,7 +288,9 @@ fn symlinks_are_counted_and_block_a_swap() {
     std::os::unix::fs::symlink("real.bin", d.join("tree/link.bin")).unwrap();
     let arch = d.join("a.ccar");
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None)
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.unsupported, 1, "symlink was not reported");
     assert_eq!(stats.files, 1, "regular file must still be archived");
     let _ = fs::remove_dir_all(&d);
@@ -265,7 +330,9 @@ fn shrinking_repack_commits_the_new_footer() {
     let big = fs::metadata(&arch).unwrap().len();
 
     fs::remove_dir_all(d.join("tree/drop")).unwrap();
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
     let small = fs::metadata(&arch).unwrap().len();
     assert!(small < big, "archive did not shrink: {big} -> {small}");
     assert_eq!(small, stats.archive_bytes);
@@ -288,6 +355,10 @@ fn shrinking_repack_commits_the_new_footer() {
 fn symlink_cannot_pass_the_idle_check() {
     let d = scratch("linkslow");
     write(&d, "real.bin", b"payload");
+    // A regular file that stays put, so the tree is not rejected as empty
+    // before the link is examined. This test is about the idle check, not about
+    // whether an empty tree may overwrite an archive.
+    write(&d, "keep.bin", b"unrelated");
     let arch = d.join("a.ccar");
     pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
 
@@ -305,8 +376,45 @@ fn symlink_cannot_pass_the_idle_check() {
         .set_modified(mtime)
         .unwrap();
 
-    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.unsupported, 1, "link was treated as already archived");
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// A tree whose only entries are symlinks holds nothing this format can
+/// restore, so a repack must not replace a full archive with the empty index it
+/// would produce. The packer refuses to swap on unsupported entries, but by
+/// then the archive has already been rewritten in place.
+#[cfg(unix)]
+#[test]
+fn a_symlink_only_tree_keeps_the_previous_archive() {
+    let d = scratch("linksonly");
+    write(&d, "real.bin", b"payload that must survive");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let before = fs::read(&arch).unwrap();
+
+    fs::remove_file(d.join("tree/real.bin")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", d.join("tree/real.bin")).unwrap();
+
+    let err = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .expect_err("a tree with no regular files must not overwrite the archive");
+    assert!(err.to_string().contains("no regular files"), "{err}");
+    assert_eq!(
+        fs::read(&arch).unwrap(),
+        before,
+        "the previous archive was rewritten by a pack that archived nothing"
+    );
+
+    // The old archive must still restore, which is the whole point of keeping it.
+    let out = d.join("r");
+    extract_all(&arch, &out, false).unwrap();
+    assert_eq!(
+        fs::read(out.join("real.bin")).unwrap(),
+        b"payload that must survive"
+    );
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -482,6 +590,45 @@ fn failed_pack_leaves_no_temp_archive() {
     let _ = fs::remove_dir_all(&d);
 }
 
+/// A pack killed mid-append leaves the end of the file holding neither the old
+/// footer nor the new one, and the in-memory tail restore cannot run because
+/// SIGKILL skips `Drop`. The next pack must treat the archive as absent and
+/// rebuild from the tree, which is still there — `--swap` only deletes after a
+/// successful pack.
+#[test]
+fn a_crashed_append_is_rebuilt_from_the_tree() {
+    let d = scratch("torn");
+    write(&d, "a.bin", &[3u8; 4096]);
+    write(&d, "b.bin", b"second file");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let good = read_index(&arch).unwrap();
+    assert_eq!(good.iter().filter(|e| !e.is_dir()).count(), 2);
+
+    // Simulate the crash: the index and footer are gone, fresh frames are not.
+    let len = fs::metadata(&arch).unwrap().len();
+    let truncated = len - (good.len() as u64 * 8) - 8;
+    let mut bytes = fs::read(&arch).unwrap();
+    bytes.truncate(truncated as usize);
+    fs::write(&arch, &bytes).unwrap();
+    assert!(
+        read_index(&arch).is_err(),
+        "archive should be unreadable now"
+    );
+
+    // A repack must not refuse, and must produce something usable again.
+    let stats = pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch))
+        .expect("a torn archive must not block the repack")
+        .into_stats();
+    assert_eq!(stats.recompressed, 2, "a rebuild must recompress the files");
+
+    let out = d.join("r");
+    extract_all(&arch, &out, false).unwrap();
+    assert_eq!(fs::read(out.join("a.bin")).unwrap(), vec![3u8; 4096]);
+    assert_eq!(fs::read(out.join("b.bin")).unwrap(), b"second file");
+    let _ = fs::remove_dir_all(&d);
+}
+
 /// Appending never reclaims superseded frames, so repeated rebuilds used to
 /// grow the archive without bound: six rebuilds of one 4 MB artifact left a
 /// 24 MB archive. Dead bytes must trigger a rebuild instead.
@@ -510,6 +657,48 @@ fn repeated_rebuilds_do_not_grow_the_archive() {
     let out = d.join("restored");
     extract_all(&arch, &out, false).unwrap();
     assert_eq!(fs::read(out.join("big.bin")).unwrap().len(), body.len());
+    let _ = fs::remove_dir_all(&d);
+}
+
+/// `Path::join` with an absolute path discards the base entirely, so an
+/// absolute entry would write wherever it names. Rejecting it is the only
+/// correct answer: there is no tree-relative meaning to give it.
+#[test]
+fn extraction_refuses_an_absolute_path() {
+    use cargo_compact::format;
+    use std::io::Write;
+
+    let d = scratch("abs");
+    let arch = d.join("evil.ccar");
+    let body = b"payload";
+    let frame = zstd::encode_all(&body[..], 1).unwrap();
+    let mut f = fs::File::create(&arch).unwrap();
+    format::write_header(&mut f).unwrap();
+    f.write_all(&frame).unwrap();
+    let index_at = format::HEADER_LEN as u64 + frame.len() as u64;
+    let target = d.join("absolute-target.txt");
+    let entry = format::Entry {
+        path: target.to_string_lossy().into_owned(),
+        mode: 0o100644,
+        mtime_sec: 0,
+        mtime_nsec: 0,
+        raw_len: body.len() as u64,
+        hash: hash64(body),
+        comp_off: format::HEADER_LEN as u64,
+        comp_len: frame.len() as u64,
+    };
+    let index = format::encode_index(&[entry]);
+    f.write_all(&index).unwrap();
+    f.write_all(&format::footer(index_at)).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    let err = extract_all(&arch, &d.join("restored"), false).expect_err("absolute path refused");
+    assert!(
+        err.to_string().contains("absolute"),
+        "unexpected error: {err}"
+    );
+    assert!(!target.exists(), "a file was written at an absolute path");
     let _ = fs::remove_dir_all(&d);
 }
 
@@ -635,7 +824,9 @@ fn large_files_stream_and_roundtrip_without_a_spool_leak() {
         .collect();
     write(&d, "big.bin", &body);
     let arch = d.join("a.ccar");
-    let stats = pack_dir(&d.join("tree"), &arch, Level::default(), 1, None).unwrap();
+    let stats = pack_dir(&d.join("tree"), &arch, Level::default(), 1, None)
+        .unwrap()
+        .into_stats();
     assert_eq!(stats.files, 1);
 
     // The spool must not survive a successful pack.

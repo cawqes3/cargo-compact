@@ -15,8 +15,8 @@ USAGE:
 
 COMMANDS:
   sweep      remove artifacts whose crate is no longer in Cargo.lock
-  pack       tar+zstd the profile dir into target/<profile>.tar.zst
-  unpack     restore target/<profile> from that archive
+  pack       compress target/ into .cargo-compact/target.ccar
+  unpack     restore target/ from that archive
   daemon     idle watcher: sweep + pack after N idle seconds
   doctor     print resolved paths and tool availability
   config     interactive: set debug info / incremental / shared target dir
@@ -28,7 +28,7 @@ FLAGS:
   --threads <n>      zstd threads, default half of cores
   --idle <secs>      daemon idle threshold, default 900
   --dry-run          report only, change nothing
-  --swap             (pack) delete the profile dir after a successful pack
+  --swap             (pack) delete target/ after a successful pack
   --json             machine-readable single line on stdout
   --detach           (daemon) fork off, quiet
   --watch            (daemon) keep watching instead of one-shot

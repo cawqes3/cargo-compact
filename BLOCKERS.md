@@ -178,6 +178,61 @@ expensive end of the curve, and autostart must still never delete.
 
 ## Closed
 
+- **A manual `sweep` deleted from the tree an in-flight `pack` was reading.**
+  `sweep_cmd` took no lock; only the daemon coordinated the two, and only
+  because it holds the lock around both calls. A standalone `cargo-compact
+  sweep` against a tree being packed could remove an artifact mid-read and fail
+  the pack after most of it had been compressed. `sweep_cmd` now takes the same
+  exclusive lock as `pack_cmd`. Verified against an externally held `flock(2)`:
+  `sweep` and `pack` both exit 75 while it is held, 0 once released.
+- **Restore ran with no lock at all, against both the packer and itself.**
+  `pack_cmd` and the daemon take an exclusive lock, but `unpack` — and the
+  shim's automatic restore, which is the path every user hits — took nothing.
+  Two separate hazards:
+  1. In-place appending. Between the first fresh frame and the new footer the
+     end of the file is still the *old* index, so a reader landing in that
+     window decodes a torn footer and silently skips the tree, turning the next
+     build cold.
+  2. Two restores at once. `extract_file` truncates before it writes, so an
+     interleaved pair can leave a partially written artifact.
+
+  A shared lock would have fixed (1) and left (2). `unpack` therefore takes the
+  lock *exclusively*. Blocking forever would have been a regression, though: the
+  daemon takes the lock and *then* waits up to 600 s for the build that spawned
+  it to exit, so an unbounded restore would have stalled every build overlapping
+  that window. Restore waits at most 20 s and then skips, which costs a cold
+  build instead of a stall. Measured against an externally held `flock(2)`:
+  exits after 20013 ms with "archive busy; skipping restore", and a later build
+  restores normally once the lock is free. Covered by
+  `a_reader_waits_for_a_writer_holding_the_lock` (ablation: fails when the
+  reader uses `try_lock` instead of `lock`). The lock is `flock`-based, so the
+  test uses two threads rather than two processes; intra-process exclusion is
+  exactly what it exercises.
+- **Every repack rewrote the whole archive, so the append path was dead code.**
+  `pack()` wrote into `target.ccar.tmp` while passing the real `target.ccar` as
+  the previous archive. `append_start` refuses unless the path being written
+  *is* the previous archive, so the two never matched and every repack copied
+  every unchanged frame. The README's "a repack appends; it never rewrites" was
+  false, and the tests did not notice because they called `pack_dir` directly
+  with matching paths. In-place writing is now the default and staging is used
+  only when there is no previous archive to extend. Measured on a live project:
+  a two-file change wrote 5342 bytes of a 26743-byte archive. Covered by
+  `a_repack_extends_the_archive_instead_of_rebuilding_it` (ablation: fails
+  against the staging path).
+- **The fix above exposed a deletion bug on the error path.** `pack_staged`
+  removed its output path on failure. That was right for a staging file and
+  catastrophic when the path was the archive itself, which is where the
+  previous archive lives. It now removes only a path that is not the previous
+  archive. Covered by `empty_pack_keeps_the_previous_archive_intact`.
+- **A directory-only pack could still clobber a full archive.** The in-place
+  path had no protection against publishing an index with no files in it over a
+  good archive. `pack_dir` now refuses before the sink opens. Covered by the
+  same test.
+- **Help text described a format the code no longer used.** It advertised
+  `tar+zstd ... target/<profile>.tar.zst` and `--swap` as deleting "the profile
+  dir". It now names `.cargo-compact/target.ccar` and `target/`.
+- **`resolve_profile` probed for `<profile>.tar.zst`**, which nothing has
+  written since the archive format changed.
 - **Failed pack stranded a full-size `target.tmp`.** Fixed with a `Drop` guard
   on `Sink`. Covered by `failed_pack_leaves_no_temp_archive`.
 - **No fsync before deleting the tree.** `flush()` on a raw `File` is a no-op,

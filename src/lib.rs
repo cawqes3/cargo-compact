@@ -20,7 +20,7 @@ mod sweep;
 pub use artifact::artifact_stem;
 pub use extract::{extract_all, extract_file};
 pub use level::Level;
-pub use lockfile::{Lock, acquire_lock};
+pub use lockfile::{Lock, acquire_lock, acquire_write};
 pub use packer::{ARCHIVE_DIR, ARCHIVE_NAME, archive_path, pack, toolchain_matches, unpack};
 pub use paths::{default_threads, find_target_dir, idle_for, profile_dir};
 pub use sweep::{lock_names, normalize_crate_name, sweep};

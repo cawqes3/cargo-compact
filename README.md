@@ -49,9 +49,16 @@ incremental repacking reads instead of the tree.
 
 Three things worth stating plainly:
 
-- **A repack appends; it never rewrites.** Reused frames stay at their existing
-  offset and are never copied, so a one-file change writes one frame plus the
-  index. That is why it costs 0.08 s and not a full pass over 960 MB.
+- **A repack appends instead of rewriting.** Reused frames stay at their
+  existing offset and are never copied, so a one-file change writes one frame
+  plus the index. That is why it costs 0.08 s and not a full pass over 960 MB.
+  Appending leaves superseded frames behind, so once an eighth of the body is
+  unreachable the next repack compacts instead of extending; that bounds the
+  archive instead of letting it grow with every rebuild.
+
+The append path is exercised by `a_repack_extends_the_archive_instead_of_rebuilding_it`,
+which asserts that an unchanged frame keeps its offset and that a one-file
+change grows the archive by far less than its own size.
 - **An idle repack does no I/O.** If every path has the same size and mtime, the
   archive is left alone entirely (0.02 s, no rewrite). This is measured, not
   inferred: the archive's inode is unchanged afterwards.
