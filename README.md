@@ -110,7 +110,7 @@ All commands accept `--target-dir`, `--profile`, `--level` (default `3`), `--thr
 Yes. `rustc` and `cargo` still require real files with real mtimes inside `target/` during a build (there is no FUSE/virtual filesystem layer in v0.2). `cargo-compact` shrinks what `cargo` emits at the source via `cargo compact config` (`CARGO_PROFILE_DEV_DEBUG=1`, `CARGO_INCREMENTAL=0`), then deletes `target/` **at rest** between builds (`--swap`) so idle workspaces only keep the compacted representation on disk.
 
 **Daemon status: experimental / lightly tested**
-Core pack/unpack/sweep/CAS behavior is covered by 63 unit and integration tests, while the background daemon and `build.rs` hook still have known rough edges:
+Core pack/unpack/sweep/CAS behavior is covered by 72 unit and integration tests, while the background daemon and `build.rs` hook still have known rough edges:
 - **Windows daemon/shim gaps:** `wait_for_exit` and `build.rs`'s `parent_pid()` are no-ops on non-Unix targets (relying on `wait_idle` + `drift_after_pack`), and the shim/daemon integration tests only run shell-scripted `cargo` stubs on Unix.
 - **`--watch` is lightly tested:** covered by a short 2-write integration test rather than multi-hour soak tests across 10+ concurrent agents, and probes `deps_mtime` for a single `--profile`.
 - **External `build.rs` soak testing:** `cargo_compact::autostart()` is unit-tested as a no-op under `CARGO_COMPACT_DISABLE=1`, not yet soak-tested inside external consumer crates.
@@ -132,6 +132,17 @@ Core pack/unpack/sweep/CAS behavior is covered by 63 unit and integration tests,
 ## Smaller archives in v0.4.0 (real project, measured)
 
 `sweep` now also prunes stale build generations (`deps/`, `build/`, `incremental/`) for crates that appear once in `Cargo.lock`, and repack reclaims frames of deleted files. On a real 16 GiB web-backend `target/` with months of history: **5.86 GB -> 3.66 GB archive (-37 %)**. Ideas we measured and rejected (LDM, BCJ, FastCDC, delta) are logged with numbers in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+
+## Disclosure
+
+What to know before trusting the numbers:
+
+- **The headline `-37 %` is one project.** 5.86 GB -> 3.66 GB was measured on a single 16 GiB web-backend `target/` with months of stale build history. A freshly built target has little to sweep; expect far less there. Compression gains (`-64 %` single, `-97 %` shared) come from the benchmarks below, which you can re-run (`scripts/bench.sh`, `scripts/stress_bench.sh`).
+- **Generation sweep is deliberately conservative.** It only touches crates that appear exactly once in `Cargo.lock`, keeps the newest 2 generations plus anything within 1 h (`CARGO_COMPACT_GEN_WINDOW_SECS`), and does nothing without a lockfile. A wrong deletion costs a rebuild, never source data.
+- **Several ideas did not work** (zstd LDM, BCJ, FastCDC, delta, "3-4x" from debuginfo) and were not shipped; numbers in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+- **Daemon and `build.rs` hook are experimental** (see above); not soak-tested over hours with 10+ agents.
+- **Unexplained once:** during development Cargo reported a stale `target/` as fresh after source edits until the crate was cleaned. Cause unknown (possibly restored mtimes after unpack); if you see stale builds, run `CARGO_COMPACT_DISABLE=1 cargo clean -p <crate>` and open an issue.
+- **Development process:** written with heavy AI-agent assistance, reviewed with CodeRabbit (which caught a real over-deletion risk, fixed in 0.4.0) and checked by the test suite and clippy. Benchmarks ran on one Linux/btrfs machine.
 
 ## Verifiable benchmarks (v0.3.0)
 
