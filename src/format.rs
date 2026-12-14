@@ -96,13 +96,10 @@ impl Hash128 {
             self.mix(word);
             self.tail_len = 0;
         }
-        let mut words = bytes.chunks_exact(8);
-        for w in words.by_ref() {
-            self.mix(u64::from_le_bytes([
-                w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7],
-            ]));
+        let (words, rest) = bytes.as_chunks::<8>();
+        for w in words {
+            self.mix(u64::from_le_bytes(*w));
         }
-        let rest = words.remainder();
         self.tail[..rest.len()].copy_from_slice(rest);
         self.tail_len = rest.len();
     }
