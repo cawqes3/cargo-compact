@@ -320,3 +320,129 @@ fn autostart_is_safe_noop_when_disabled() {
     // hook can be invoked cleanly without panicking or failing.
     cargo_compact::autostart();
 }
+
+fn age(path: &std::path::Path, hours_ago: u64) {
+    let t = std::time::SystemTime::now() - std::time::Duration::from_secs(hours_ago * 3600);
+    let f = fs::File::options().write(true).open(path).unwrap();
+    f.set_modified(t).unwrap();
+}
+
+#[test]
+fn generation_sweep_drops_old_hashes_in_all_layouts() {
+    let root = std::env::temp_dir().join(format!("cc-gen-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dbg = root.join("debug");
+    let deps = dbg.join("deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::write(
+        root.join("Cargo.lock"),
+        "[[package]]\nname = \"app\"\n\n[[package]]\nname = \"syn\"\n",
+    )
+    .unwrap();
+    // five test-binary generations: newest two kept, older three dropped
+    for (i, h) in [
+        "aaaaaaaaaaaaaaa1",
+        "aaaaaaaaaaaaaaa2",
+        "aaaaaaaaaaaaaaa3",
+        "aaaaaaaaaaaaaaa4",
+        "aaaaaaaaaaaaaaa5",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let p = deps.join(format!("app-{h}"));
+        fs::write(&p, vec![0u8; 100]).unwrap();
+        age(&p, (4 - i as u64) * 10);
+    }
+    // incremental: crate-<13 base36>
+    let inc = dbg.join("incremental");
+    for (name, hrs) in [
+        ("app-0abcdefghijkl", 0u64),
+        ("app-1abcdefghijkl", 20),
+        ("app-2abcdefghijkl", 30),
+    ] {
+        let d = inc.join(name).join("s-1");
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("dep-graph.bin");
+        fs::write(&f, vec![0u8; 50]).unwrap();
+        age(&f, hrs);
+    }
+    // new build layout: build/<pkg>/<hash>/
+    let build = dbg.join("build");
+    for (h, hrs) in [
+        ("bbbbbbbbbbbbbbb1", 0u64),
+        ("bbbbbbbbbbbbbbb2", 20),
+        ("bbbbbbbbbbbbbbb3", 30),
+    ] {
+        let d = build.join("syn").join(h).join("out");
+        fs::create_dir_all(&d).unwrap();
+        let f = d.join("gen.rs");
+        fs::write(&f, vec![0u8; 10]).unwrap();
+        age(&f, hrs);
+    }
+
+    let dry = sweep(&root, "dev", true);
+    assert_eq!(dry.removed_files, 3 + 1 + 1);
+    assert!(
+        deps.join("app-aaaaaaaaaaaaaaa1").exists(),
+        "dry run deleted"
+    );
+
+    let rep = sweep(&root, "dev", false);
+    assert_eq!(rep.removed_files, 5);
+    let left = fs::read_dir(&deps).unwrap().count();
+    assert_eq!(left, 2, "newest two generations stay");
+    assert!(inc.join("app-0abcdefghijkl").exists());
+    assert!(inc.join("app-1abcdefghijkl").exists());
+    assert!(!inc.join("app-2abcdefghijkl").exists());
+    assert!(build.join("syn/bbbbbbbbbbbbbbb1").exists());
+    assert!(build.join("syn/bbbbbbbbbbbbbbb2").exists());
+    assert!(!build.join("syn/bbbbbbbbbbbbbbb3").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn generation_sweep_keeps_recent_generations() {
+    let root = std::env::temp_dir().join(format!("cc-gen-recent-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let deps = root.join("debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    fs::write(root.join("Cargo.lock"), "[[package]]\nname = \"foo\"\n").unwrap();
+    for h in ["cccccccccccccccc", "dddddddddddddddd", "eeeeeeeeeeeeeeee"] {
+        fs::write(deps.join(format!("libfoo-{h}.rlib")), b"x").unwrap();
+    }
+    let rep = sweep(&root, "dev", false);
+    assert_eq!(rep.removed_files, 0, "generations built together must stay");
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn generation_sweep_skips_shared_stems_and_non_ascii_names() {
+    let root = std::env::temp_dir().join(format!("cc-gen-shared-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let deps = root.join("debug/deps");
+    fs::create_dir_all(&deps).unwrap();
+    // `integration` (test binaries of many members) is not a package;
+    // `syn` has two versions locked; neither may be pruned.
+    fs::write(
+        root.join("Cargo.lock"),
+        "[[package]]\nname = \"syn\"\n\n[[package]]\nname = \"syn\"\n",
+    )
+    .unwrap();
+    for (i, h) in ["1111111111111111", "2222222222222222", "3333333333333333"]
+        .iter()
+        .enumerate()
+    {
+        for stem in ["integration", "libsyn"] {
+            let ext = if stem == "libsyn" { ".rlib" } else { "" };
+            let p = deps.join(format!("{stem}-{h}{ext}"));
+            fs::write(&p, b"x").unwrap();
+            age(&p, (2 - i as u64) * 30);
+        }
+    }
+    let inc = root.join("debug/incremental");
+    fs::create_dir_all(inc.join("日本語日本語日本語日本語")).unwrap();
+    let rep = sweep(&root, "dev", false);
+    assert_eq!(rep.removed_files, 0, "shared stems must survive");
+    let _ = fs::remove_dir_all(&root);
+}

@@ -14,8 +14,8 @@ fn fail(e: std::io::Error) -> ExitCode {
 fn ask_debug_level() -> std::io::Result<&'static str> {
     println!("debug info for dev builds?");
     println!("  1) full (default rustc, biggest artifacts)");
-    println!("  2) line-tables-only (debuggable, ~40% smaller)");
-    println!("  3) none (fastest, no stepping)");
+    println!("  2) line-tables-only (stack traces + stepping by line; ~15-20% smaller packed)");
+    println!("  3) none (no debugger info; ~50% smaller packed, measured)");
     print!("choose [2]: ");
     std::io::stdout().flush()?;
     let mut line = String::new();
@@ -23,7 +23,7 @@ fn ask_debug_level() -> std::io::Result<&'static str> {
     Ok(match line.trim() {
         "1" => "2",
         "3" => "0",
-        _ => "1",
+        _ => "line-tables-only",
     })
 }
 

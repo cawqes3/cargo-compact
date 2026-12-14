@@ -14,7 +14,7 @@ USAGE:
   cargo compact <cmd> [flags]      (also usable as `cargo-compact`)
 
 COMMANDS:
-  sweep      remove artifacts whose crate is no longer in Cargo.lock
+  sweep      drop orphaned crates + stale build generations (deps/build/incremental)
   pack       compress target/ into .cargo-compact/target.ccar
   unpack     restore target/ from that archive
   daemon     idle watcher: sweep + pack after N idle seconds
@@ -42,6 +42,7 @@ ENV:
   CARGO_COMPACT_STORE=<dir>      shared store root (default OS cache dir)
   CARGO_COMPACT_IDLE=<secs>      shim background reclaim delay (default 0)
   CARGO_COMPACT_MAX_PACKERS=<n>  max concurrent shared-store packers (default 2, 1..16)
+  CARGO_COMPACT_GEN_WINDOW_SECS=<n>  sweep keeps generations within n s of newest (default 3600)
   CARGO_COMPACT_DISABLE=1        bypass shim, restore, and build.rs hook
 ";
 

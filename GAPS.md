@@ -25,8 +25,11 @@ Verified via `./scripts/stress_bench.sh` on real NVMe `btrfs` (`10` worktrees ×
 ## [ ] sweep can drop patched path overrides
 A crate removed from `Cargo.lock` but still referenced by `[patch]` or a path override may be swept. The cost is a rebuild, never data loss, but it should be detected by cross-checking the manifest.
 
-## [ ] incremental caches are never pruned
-`target/debug/incremental` is reported by `doctor` but never swept. Generation-based pruning would handle it; we deliberately do not, because incremental state is live and hard to classify safely.
+## [x] stale generations & incremental caches are pruned
+`sweep` keeps the newest 2 generations per crate (plus anything within 1 h of the newest) in `deps/`, `build/` and `incremental/`. See [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
+
+## [x] delta compression against sibling binaries
+Tried and rejected: -42 % on small test binaries, but only 2.3 % of a real swept target. See docs/EXPERIMENTS.md #6.
 
 ## [ ] cargo config writes `[env]` settings only on explicit `cargo compact config`
 Leaving user configuration untouched unless requested is intentional, though an optional non-interactive flag would help scripted setup.

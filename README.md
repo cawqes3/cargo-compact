@@ -90,7 +90,7 @@ Or add it under `[dependencies]` (`cargo-compact = "0.3"`) and skip writing a `b
 ### 3. Direct CLI & scripted pipelines
 
 ```sh
-cargo compact sweep                         # drop artifacts absent from Cargo.lock
+cargo compact sweep                         # drop orphaned crates + stale build generations
 cargo compact pack --swap                   # verify & compress target/ -> .cargo-compact/target.ccar, delete target/
 cargo compact pack --swap --shared          # pack into shared CAS store + delete target/
 cargo compact unpack                        # parallel streaming restore
@@ -128,6 +128,10 @@ Core pack/unpack/sweep/CAS behavior is covered by 63 unit and integration tests,
 | `cargo-compact` | **yes** | **yes (-64% single / -97% shared)** | **yes (`--shared`)** | **yes (`0.05 s` shim)** |
 
 ---
+
+## Smaller archives in v0.4.0 (real project, measured)
+
+`sweep` now also prunes stale build generations (`deps/`, `build/`, `incremental/`) for crates that appear once in `Cargo.lock`, and repack reclaims frames of deleted files. On a real 16 GiB web-backend `target/` with months of history: **5.86 GB -> 3.66 GB archive (-37 %)**. Ideas we measured and rejected (LDM, BCJ, FastCDC, delta) are logged with numbers in [docs/EXPERIMENTS.md](docs/EXPERIMENTS.md).
 
 ## Verifiable benchmarks (v0.3.0)
 

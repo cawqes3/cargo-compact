@@ -378,7 +378,14 @@ pub(crate) fn pack_dir_with_probe(
         ));
     }
 
-    let appending = append_point(archive, previous, &old_entries, old_file.is_some());
+    let present: std::collections::HashSet<&str> = files.iter().map(|i| i.rel.as_str()).collect();
+    let appending = append_point(
+        archive,
+        previous,
+        &old_entries,
+        &present,
+        old_file.is_some(),
+    );
     let mut sink = Sink::open(archive, appending, old_file.as_ref())?;
 
     let mut stats = PackStats::default();
@@ -765,6 +772,7 @@ fn append_point(
     archive: &Path,
     previous: Option<&Path>,
     old_entries: &[Entry],
+    present: &std::collections::HashSet<&str>,
     have_old_file: bool,
 ) -> Option<u64> {
     if !have_old_file {
@@ -775,7 +783,7 @@ fn append_point(
     // rebuilt repeatedly grew 33 -> 43 -> 50 -> 60 MB in four cycles, because
     // each cycle appended fresh frames for the changed files while the
     // threshold left the superseded ones in place.
-    if dead_bytes(archive, old_entries) * 8 > at {
+    if dead_bytes(archive, old_entries, present) * 8 > at {
         return None;
     }
     Some(at)
@@ -792,11 +800,18 @@ fn append_start(archive: &Path, previous: Option<&Path>) -> Option<u64> {
 /// Bytes of the archive body that no live entry points at plus the gap between
 /// the end of the live frames and the index. Appending leaves old frames
 /// behind, so this is what a compaction would reclaim.
-fn dead_bytes(archive: &Path, old: &[Entry]) -> u64 {
+///
+/// Frames of files that are gone from the tree (swept, deleted) count as dead:
+/// the new index will not reference them.
+fn dead_bytes(archive: &Path, old: &[Entry], present: &std::collections::HashSet<&str>) -> u64 {
     let Ok(at) = index_offset(archive) else {
         return 0;
     };
-    let live: u64 = old.iter().map(|e| e.comp_len).sum();
+    let live: u64 = old
+        .iter()
+        .filter(|e| present.contains(e.path.as_str()))
+        .map(|e| e.comp_len)
+        .sum();
     at.saturating_sub(live)
 }
 

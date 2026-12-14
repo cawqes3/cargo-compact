@@ -844,3 +844,37 @@ fn large_files_stream_and_roundtrip_without_a_spool_leak() {
     unsafe { std::env::remove_var("CARGO_COMPACT_LARGE_BYTES") };
     let _ = fs::remove_dir_all(&d);
 }
+
+/// Files removed from the tree (e.g. by `sweep`) must not stay in the archive:
+/// their frames count as dead and trigger a rebuild on the next repack.
+#[test]
+fn repack_after_deletion_reclaims_removed_files() {
+    let d = scratch("reclaim");
+    let mut state = 0x1234_5678_9abc_def0u64;
+    let mut noise = |n: usize| -> Vec<u8> {
+        (0..n)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 24) as u8
+            })
+            .collect()
+    };
+    write(&d, "keep.bin", &noise(64 * 1024));
+    write(&d, "drop1.bin", &noise(512 * 1024));
+    write(&d, "drop2.bin", &noise(512 * 1024));
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+    let before = fs::metadata(&arch).unwrap().len();
+
+    fs::remove_file(d.join("tree/drop1.bin")).unwrap();
+    fs::remove_file(d.join("tree/drop2.bin")).unwrap();
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, Some(&arch)).unwrap();
+    let after = fs::metadata(&arch).unwrap().len();
+    assert!(
+        after * 4 < before,
+        "archive kept dead frames: {before} -> {after}"
+    );
+    let _ = fs::remove_dir_all(&d);
+}
