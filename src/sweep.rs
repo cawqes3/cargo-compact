@@ -248,7 +248,7 @@ fn sweep_generations(pdir: &Path, single: &HashSet<String>, dry_run: bool, rep: 
                     (m, paths)
                 })
                 .collect();
-            ranked.sort_by(|a, b| b.0.cmp(&a.0));
+            ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
             let newest = ranked[0].0;
             for (m, paths) in ranked.into_iter().skip(KEEP_NEWEST) {
                 if newest.duration_since(m).unwrap_or_default() <= window {
