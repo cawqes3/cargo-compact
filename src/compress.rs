@@ -32,6 +32,14 @@ pub(crate) struct StreamedFrame {
     pub(crate) comp_len: u64,
 }
 
+impl Drop for StreamedFrame {
+    fn drop(&mut self) {
+        if !self.spool.as_os_str().is_empty() {
+            let _ = std::fs::remove_file(&self.spool);
+        }
+    }
+}
+
 /// Compress every `Plan::Fresh` payload in a batch, returning them in plan order.
 ///
 /// A batch is capped at [`BATCH_BYTES`] of input, so the compressed output held
@@ -168,10 +176,6 @@ fn large_threshold() -> u64 {
 /// Size of the chunks used when streaming a large file through zstd.
 pub(crate) const STREAM_CHUNK: usize = 128 * 1024;
 
-/// Mode recorded for a regular file on platforms without permission bits.
-#[cfg(not(unix))]
-const DEFAULT_FILE_MODE: u32 = 0o644;
-
 /// Hash and compress a file that is too large to hold in memory.
 ///
 /// The file is read twice: once to hash the exact bytes, once to compress them.
@@ -204,17 +208,7 @@ fn compress_streamed(
 
 /// Hash a file in fixed-size chunks; its size never affects peak memory.
 fn hash_file(path: &Path) -> io::Result<u64> {
-    let mut f = File::open(path)?;
-    let mut buf = vec![0u8; STREAM_CHUNK];
-    let mut h = format::Hash64::new();
-    loop {
-        let n = f.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        h.update(&buf[..n]);
-    }
-    Ok(h.finish())
+    format::hash_file64(path, STREAM_CHUNK)
 }
 
 /// Compress `src` into `dst` chunk by chunk, returning the compressed length.

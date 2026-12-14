@@ -1,14 +1,14 @@
 //! Argument model and parser. Two flat structs rather than one god struct.
 
 use cargo_compact::Level;
-use std::path::PathBuf;
+use std::path::Path;
 
-/// Options carrying a value.
+/// Options carrying a value (boxed strings/paths keep the struct compact).
 #[derive(Default)]
 pub struct Args {
-    pub cmd: String,
-    pub profile: Option<String>,
-    pub target_dir: Option<PathBuf>,
+    pub cmd: Box<str>,
+    pub profile: Option<Box<str>>,
+    pub target_dir: Option<Box<Path>>,
     pub level: Option<Level>,
     pub threads: Option<u32>,
     pub idle: Option<u64>,
@@ -27,6 +27,7 @@ impl Flags {
     pub const DETACH: u8 = 1 << 3;
     pub const WATCH: u8 = 1 << 4;
     pub const QUIET: u8 = 1 << 5;
+    pub const SHARED: u8 = 1 << 6;
 
     #[inline]
     pub fn has(self, bit: u8) -> bool {
@@ -62,6 +63,10 @@ impl Flags {
     pub fn quiet(self) -> bool {
         self.has(Self::QUIET)
     }
+    #[inline]
+    pub fn shared(self) -> bool {
+        self.has(Self::SHARED)
+    }
 }
 
 pub enum Parsed {
@@ -94,8 +99,13 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
             "--detach" => flags.set(Flags::DETACH),
             "--watch" => flags.set(Flags::WATCH),
             "--quiet" | "-q" => flags.set(Flags::QUIET),
-            "--profile" => args.profile = argv.next(),
-            "--target-dir" => args.target_dir = argv.next().map(PathBuf::from),
+            "--shared" => flags.set(Flags::SHARED),
+            "--profile" => args.profile = argv.next().map(String::into_boxed_str),
+            "--target-dir" => {
+                args.target_dir = argv
+                    .next()
+                    .map(|s| std::path::PathBuf::from(s).into_boxed_path())
+            }
             "--level" => {
                 args.level = argv
                     .next()
@@ -118,7 +128,11 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
         }
     }
 
-    args.cmd = positional.first().cloned().unwrap_or_default();
+    args.cmd = positional
+        .into_iter()
+        .next()
+        .unwrap_or_default()
+        .into_boxed_str();
     Ok(Parsed::Run { args, flags })
 }
 

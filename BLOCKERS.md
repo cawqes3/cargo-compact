@@ -188,6 +188,19 @@ expensive end of the curve, and autostart must still never delete.
 - **Restore ran with no lock at all, against both the packer and itself.**
   `pack_cmd` and the daemon take an exclusive lock, but `unpack` — and the
   shim's automatic restore, which is the path every user hits — took nothing.
+  Fixed with split locks under `.cargo-compact/<stem>.lock` (I/O) and
+  `.cargo-compact/<stem>.daemon.lock` (single-instance daemon), plus
+  `daemon_lock_does_not_block_unpack_while_idle` in `tests/daemon.rs`.
+- **`already_current` buffered whole files into `Vec` and lacked an mtime fast-path.**
+  Replaced with `(len, mtime)` fast-path + 128 KiB streaming hash, cutting warm
+  restore check peak RSS to ~4.1 MiB. Covered by
+  `unpack_already_current_uses_mtime_fast_path_and_streaming_hash` in `tests/store.rs`.
+- **Windows compilation broke on `DEFAULT_FILE_MODE` and `build.rs`/`--watch` gaps.**
+  Moved `DEFAULT_FILE_MODE` into `archive.rs`, switched `build.rs` `parent_pid()`
+  to POSIX `getppid(2)` + `CI` + `CARGO_COMPACT_SHIM_DEPTH` skip, implemented
+  real `--watch` loop, and added GitHub Actions CI for Linux, macOS, and Windows.
+  `pack_cmd` and the daemon take an exclusive lock, but `unpack` — and the
+  shim's automatic restore, which is the path every user hits — took nothing.
   Two separate hazards:
   1. In-place appending. Between the first fresh frame and the new footer the
      end of the file is still the *old* index, so a reader landing in that

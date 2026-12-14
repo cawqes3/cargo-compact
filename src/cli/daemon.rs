@@ -1,0 +1,279 @@
+//! Background compactor daemon (`daemon` subcommand).
+
+use super::args::{Args, Flags};
+use super::commands::{MIB, fail};
+use cargo_compact::*;
+use std::fs::OpenOptions;
+use std::path::Path;
+use std::process::{Command, ExitCode, Stdio};
+use std::time::{Duration, Instant, SystemTime};
+
+/// Default seconds a tree must be untouched before the daemon acts.
+const DEFAULT_IDLE_SECS: u64 = 900;
+/// How long to wait for the spawning build to finish before giving up.
+const WAIT_BUDGET: Duration = Duration::from_secs(600);
+/// How long a one-shot daemon waits for the tree to settle before giving up.
+const SETTLE: Duration = Duration::from_secs(30);
+const POLL: Duration = Duration::from_millis(200);
+const WATCH_POLL: Duration = Duration::from_millis(500);
+const ESRCH: i32 = 3;
+
+pub fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
+    let idle = Duration::from_secs(a.idle.unwrap_or(DEFAULT_IDLE_SECS));
+    if f.detach() {
+        return detach(t, profile, a, idle, f);
+    }
+    let _daemon_lock = match acquire_daemon_lock(t) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            if !f.quiet() {
+                eprintln!("cargo-compact: daemon already running for {}", t.display());
+            }
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => return fail(e),
+    };
+    if !f.quiet() {
+        let mode = if f.watch() { "watch" } else { "one-shot" };
+        eprintln!(
+            "cargo-compact: daemon on {} (idle {}s, {mode} mode)",
+            t.display(),
+            idle.as_secs()
+        );
+    }
+    if f.dry_run() {
+        if !f.quiet() {
+            eprintln!(
+                "cargo-compact: dry run; would pack{}{} for {}",
+                if f.swap() { " and swap" } else { "" },
+                a.wait_pid
+                    .map(|p| format!(" after pid {p}"))
+                    .unwrap_or_default(),
+                t.display()
+            );
+        }
+        return ExitCode::SUCCESS;
+    }
+    if let Some(pid) = a.wait_pid
+        && !wait_for_exit(pid)
+    {
+        if !f.quiet() {
+            eprintln!("cargo-compact: build {pid} did not finish; leaving the tree alone");
+        }
+        return ExitCode::SUCCESS;
+    }
+
+    run_loop(t, profile, a, f, idle);
+    ExitCode::SUCCESS
+}
+
+fn run_loop(t: &Path, profile: &str, a: &Args, f: &Flags, idle: Duration) {
+    loop {
+        if wait_idle(t, profile, idle, f) {
+            run_once(t, profile, a, f);
+        }
+        if !f.watch() {
+            break;
+        }
+        let stamp = activity_stamp(t, profile);
+        wait_for_change(t, profile, stamp);
+    }
+}
+
+fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
+    let _io_lock = match acquire_lock(t) {
+        Ok(l) => l,
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+            if !f.quiet() {
+                eprintln!("cargo-compact: tree locked; skipping cycle");
+            }
+            return;
+        }
+        Err(e) => {
+            eprintln!("cargo-compact: lock failed: {e}");
+            return;
+        }
+    };
+    if !t.is_dir() {
+        return;
+    }
+    let rep = sweep(t, profile, false);
+    if rep.removed_files > 0 && !f.quiet() {
+        eprintln!(
+            "cargo-compact: swept {} files ({:.1} MiB)",
+            rep.removed_files,
+            rep.removed_bytes as f64 / MIB
+        );
+    }
+    let threads = a.threads.unwrap_or_else(default_threads);
+    let level = a.level.unwrap_or_default();
+    let res = if f.shared() || store::shared_enabled() {
+        if let Some(store_dir) = store::default_store_dir() {
+            store::pack_shared(t, &store_dir, level, threads, f.swap()).map(|_| ())
+        } else {
+            pack(t, level, threads, f.swap()).map(|_| ())
+        }
+    } else {
+        pack(t, level, threads, f.swap()).map(|_| ())
+    };
+    if let Err(e) = res {
+        eprintln!("cargo-compact: pack failed: {e}");
+    }
+}
+
+fn activity_stamp(t: &Path, profile: &str) -> (bool, Option<SystemTime>) {
+    let exists = t.is_dir();
+    let mtime = if exists {
+        paths::deps_mtime(t, profile).or_else(|| newest_entry_mtime(t))
+    } else {
+        None
+    };
+    (exists, mtime)
+}
+
+fn newest_entry_mtime(t: &Path) -> Option<SystemTime> {
+    let mut newest: Option<SystemTime> = None;
+    for e in std::fs::read_dir(t).ok()?.flatten() {
+        if let Ok(m) = e.metadata()
+            && let Ok(mt) = m.modified()
+        {
+            newest = Some(newest.map_or(mt, |n| n.max(mt)));
+        }
+    }
+    newest.or_else(|| std::fs::metadata(t).ok()?.modified().ok())
+}
+
+fn wait_for_change(t: &Path, profile: &str, prev: (bool, Option<SystemTime>)) {
+    loop {
+        std::thread::sleep(WATCH_POLL);
+        if !t.is_dir() {
+            continue;
+        }
+        let now = activity_stamp(t, profile);
+        if now != prev || !has_archive(t) {
+            return;
+        }
+    }
+}
+
+#[cfg(unix)]
+fn wait_for_exit(pid: u32) -> bool {
+    let deadline = Instant::now() + WAIT_BUDGET;
+    loop {
+        // SAFETY: signal 0 is a pure existence probe; it has no side effects.
+        if unsafe { libc_kill(pid as i32, 0) } != 0 {
+            let errno = std::io::Error::last_os_error().raw_os_error();
+            if errno == Some(ESRCH) {
+                return true;
+            }
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+#[cfg(unix)]
+unsafe extern "C" {
+    #[link_name = "kill"]
+    fn libc_kill(pid: i32, sig: i32) -> i32;
+}
+
+#[cfg(not(unix))]
+fn wait_for_exit(_pid: u32) -> bool {
+    let _ = ESRCH;
+    true
+}
+
+fn wait_idle(t: &Path, profile: &str, idle: Duration, f: &Flags) -> bool {
+    let budget = if f.watch() { SETTLE * 40 } else { SETTLE };
+    let deadline = Instant::now() + budget;
+    let quiet_for = idle.max(POLL * 2);
+    loop {
+        if idle_for(t, profile, quiet_for) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            if !f.quiet() {
+                eprintln!(
+                    "cargo-compact: tree still busy after {}s, skipping",
+                    budget.as_secs()
+                );
+            }
+            return false;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
+fn open_daemon_log(t: &Path) -> Stdio {
+    let Ok(abs) = paths::absolute(t) else {
+        return Stdio::null();
+    };
+    let log = log_path(&abs);
+    if let Some(parent) = log.parent()
+        && std::fs::create_dir_all(parent).is_err()
+    {
+        return Stdio::null();
+    }
+    match OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(log)
+    {
+        Ok(file) => Stdio::from(file),
+        Err(_) => Stdio::null(),
+    }
+}
+
+fn detach(t: &Path, profile: &str, a: &Args, idle: Duration, f: &Flags) -> ExitCode {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(e) => return fail(e),
+    };
+    let mut cmd = Command::new(exe);
+    cmd.arg("daemon")
+        .arg("--target-dir")
+        .arg(t)
+        .arg("--profile")
+        .arg(profile)
+        .arg("--idle")
+        .arg(idle.as_secs().to_string());
+    if let Some(threads) = a.threads {
+        cmd.arg("--threads").arg(threads.to_string());
+    }
+    if let Some(level) = a.level {
+        cmd.arg("--level").arg(level.get().to_string());
+    }
+    if let Some(pid) = a.wait_pid {
+        cmd.arg("--wait-pid").arg(pid.to_string());
+    }
+    if f.watch() {
+        cmd.arg("--watch");
+    }
+    if f.quiet() {
+        cmd.arg("--quiet");
+    }
+    if f.swap() {
+        cmd.arg("--swap");
+    }
+    if f.shared() {
+        cmd.arg("--shared");
+    }
+    let spawned = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(open_daemon_log(t))
+        .spawn();
+    match spawned {
+        Ok(_child) => {
+            if !f.quiet() {
+                eprintln!("cargo-compact: daemon detached for {}", t.display());
+            }
+            ExitCode::SUCCESS
+        }
+        Err(e) => fail(e),
+    }
+}

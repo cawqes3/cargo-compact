@@ -26,17 +26,17 @@ pub struct PackStats {
 
 /// One thing found under `root`: a file or a directory, with the path relative
 /// to `root` using `/` separators.
-struct Item {
-    path: PathBuf,
-    rel: String,
-    kind: Kind,
+pub(crate) struct Item {
+    pub(crate) path: PathBuf,
+    pub(crate) rel: String,
+    pub(crate) kind: Kind,
 }
 
 /// What an entry under the tree is. Anything that is neither a regular file nor
 /// a directory (symlink, fifo, socket, device) cannot be restored by this
 /// format, so it is counted rather than silently dropped.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
+pub(crate) enum Kind {
     File,
     Dir,
     Unsupported,
@@ -45,7 +45,7 @@ enum Kind {
 /// Everything under `root` except the root itself and this tool's own control
 /// files. Directories are included, because Cargo needs `build/*/out` to exist
 /// even when it is empty and restoring the files alone would not recreate it.
-fn walk(root: &Path) -> Vec<Item> {
+pub(crate) fn walk(root: &Path) -> Vec<Item> {
     walk_checked(root).0
 }
 
@@ -114,11 +114,17 @@ fn walk_checked(root: &Path) -> (Vec<Item>, bool) {
 /// archiving it would make every repack look dirty and defeat the no-change
 /// fast path. The lock is always live by the time walking starts.
 fn is_control_file(path: &Path) -> bool {
-    path.file_name()
-        .is_some_and(|n| n == crate::LOCK_FILE || n == crate::STAMP_FILE)
+    path.file_name().is_some_and(|n| {
+        n == crate::LOCK_FILE
+            || n == crate::STAMP_FILE
+            || n.to_string_lossy().ends_with(".ccstream")
+    })
 }
 
-fn entry_meta(meta: &fs::Metadata) -> (u32, i64, u32) {
+#[cfg(not(unix))]
+const DEFAULT_FILE_MODE: u32 = 0o644;
+
+pub(crate) fn entry_meta(meta: &fs::Metadata) -> (u32, i64, u32) {
     let mode = {
         #[cfg(unix)]
         {
@@ -143,8 +149,13 @@ fn entry_meta(meta: &fs::Metadata) -> (u32, i64, u32) {
 
 /// Read the existing archive's index, if the file is a valid archive.
 pub fn read_index(archive: &Path) -> io::Result<Vec<Entry>> {
+    read_index_with_magic(archive, format::MAGIC)
+}
+
+/// Read an archive or CAS index file validating `magic`.
+pub(crate) fn read_index_with_magic(archive: &Path, magic: &[u8; 8]) -> io::Result<Vec<Entry>> {
     let mut f = File::open(archive)?;
-    format::read_header(&mut f)?;
+    format::read_header_with(&mut f, magic)?;
     let len = f.metadata()?.len();
     if len < (format::HEADER_LEN + format::FOOTER_LEN) as u64 {
         return Err(io::Error::other("archive too small"));
@@ -677,14 +688,15 @@ fn write_plan(
                     // Copy it in and drop the spool immediately so a failure
                     // later cannot leak it.
                     let (at, comp_len) = match payload.streamed {
-                        Some(s) => {
+                        Some(mut s) => {
                             let at = sink.fresh_from(&s.spool, s.comp_len)?;
                             // Best-effort: the spool is a scratch copy and a
                             // leftover is reported, never fatal.
-                            if let Err(e) = std::fs::remove_file(&s.spool) {
+                            let spool = std::mem::take(&mut s.spool);
+                            if let Err(e) = std::fs::remove_file(&spool) {
                                 eprintln!(
                                     "cargo-compact: could not remove spool {}: {e}",
-                                    s.spool.display()
+                                    spool.display()
                                 );
                             }
                             (at, s.comp_len)
@@ -779,8 +791,12 @@ fn index_offset(archive: &Path) -> io::Result<u64> {
 /// archived and must not be destroyed.
 pub fn drift_after_pack(root: &Path, archive: &Path) -> io::Result<Vec<String>> {
     let entries = read_index(archive)?;
-    let mut known: Vec<&str> = entries.iter().map(|e| e.path.as_str()).collect();
-    known.sort_unstable();
+    drift_after_pack_entries(root, entries)
+}
+
+/// Re-walk `root` and report any file that appeared or changed relative to `entries`.
+pub fn drift_after_pack_entries(root: &Path, mut entries: Vec<Entry>) -> io::Result<Vec<String>> {
+    entries.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     let mut out = Vec::new();
     let (found, covered) = walk_checked(root);
     // An incomplete scan cannot prove that everything under `root` is in the
@@ -790,7 +806,7 @@ pub fn drift_after_pack(root: &Path, archive: &Path) -> io::Result<Vec<String>> 
         out.push(".".to_string());
     }
     for item in found {
-        let Ok(idx) = known.binary_search(&item.rel.as_str()) else {
+        let Ok(idx) = entries.binary_search_by(|e| e.path.as_str().cmp(item.rel.as_str())) else {
             out.push(item.rel);
             continue;
         };
@@ -857,7 +873,7 @@ fn unchanged(files: &[Item], old: &[Entry]) -> bool {
 }
 
 /// Look up a previous entry by its archive path. The slice is pre-sorted.
-fn old_entry<'a>(old: &'a [Entry], path: &str) -> Option<&'a Entry> {
+pub(crate) fn old_entry<'a>(old: &'a [Entry], path: &str) -> Option<&'a Entry> {
     old.binary_search_by(|e| e.path.as_str().cmp(path))
         .ok()
         .map(|i| &old[i])
@@ -939,7 +955,7 @@ enum Frame {
 }
 
 /// Largest single read into memory when copying a run of frames.
-const RUN_CHUNK: u64 = 8 * 1024 * 1024;
+const RUN_CHUNK: u64 = 256 * 1024;
 
 /// Copy `len` bytes starting at `off` in `src` into `out`, positionally.
 fn copy_span(src: &File, out: &mut File, off: u64, len: u64) -> io::Result<u64> {

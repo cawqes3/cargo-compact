@@ -1,225 +1,166 @@
 # cargo-compact
 
-Keep Rust `target/` dirs small. Add the dependency and forget it: a one-shot
-daemon waits for your build to go idle, then compresses the whole tree into a
-single archive outside `target/`. `cargo compact` works the same from a shell or
-an agent.
+[![Crates.io](https://img.shields.io/crates/v/cargo-compact.svg)](https://crates.io/crates/cargo-compact)
+[![CI](https://github.com/cawqes3/cargo-compact/actions/workflows/ci.yml/badge.svg)](https://github.com/cawqes3/cargo-compact/actions/workflows/ci.yml)
+[![License: MPL-2.0](https://img.shields.io/badge/license-MPL--2.0-blue.svg)](LICENSE)
+[![MSRV: 1.89+](https://img.shields.io/badge/rustc-1.89%2B-orange.svg)](#)
 
-Rust standard library plus `zstd`. No clap, no serde, no toml.
+**Stop losing 50–100 GB of disk and blowing up RAM across parallel Rust workspaces.**
 
-> **Status: v1.** The archive format and CLI are stable enough to use, and the
-> incremental path is where the work went. Cold pack is still single-threaded,
-> and the numbers below reflect that honestly.
+If you run 10+ AI coding agents, git worktrees, or active Rust repos, every `target/` folder duplicates gigabytes of the exact same `.rlib`s, overflows `/tmp`, and stalls machines when tools buffer large artifacts into RAM. `cargo clean` destroys your build cache; `cargo-sweep` only deletes stale versions.
 
-## What it does
+`cargo-compact` **sweeps dead crates**, **compresses and deduplicates what survives** outside `target/`, **deletes raw binaries at rest** (`--swap`), and **unpacks back in milliseconds at flat RAM** right before the next `cargo` command runs.
 
-1. **Sweep** — removes artifacts in `target/*/deps` whose crate is absent from
-   `Cargo.lock`. Build scripts are never touched.
-2. **Pack** — writes every file into `.cargo-compact/target.ccar`, one zstd
-   frame per file, deliberately *outside* `target/`.
-3. **Swap** — with `--swap`, `target/` is deleted outright. No raw binaries
-   remain on disk; only the archive.
-4. **Unpack** — recreates `target/` from the archive, including when the
-   directory does not exist at all.
-
-The container is a single file: header, concatenated per-file frames, an index,
-and a footer. One frame per file is what makes packing incremental — an
-unchanged file's compressed bytes are copied into the new archive rather than
-recompressed. Empty directories are recorded too, so `build/*/out` still exists
-after a restore.
-
-## Measured
-
-Machine: **Intel i5-13400F, 10 cores / 16 threads, NVMe, 31 GB RAM, Linux.**
-Tree: 7091 files, 2.3 GB uncompressed, from a real project. Nothing else
-running on the box during measurement.
-
-| operation | result |
-|---|---:|
-| cold pack (no previous archive) | 11.7 s |
-| cold pack, 1 thread | 10.1 s |
-| cold pack, 14 threads | **4.4 s**, 1.6 GB peak RSS |
-| repack, nothing changed | **0.02 s** |
-| repack, one file changed | **0.08 s** |
-| unpack | 2.35 s, 6.3 MB peak RSS |
-| archive (the incremental cache) | 917 MB |
-
-The cache is one file: `917 MB` covering the `2.3 GB` tree. That is what
-incremental repacking reads instead of the tree.
-
-Three things worth stating plainly:
-
-- **A repack appends instead of rewriting.** Reused frames stay at their
-  existing offset and are never copied, so a one-file change writes one frame
-  plus the index. That is why it costs 0.08 s and not a full pass over 960 MB.
-  Appending leaves superseded frames behind, so once an eighth of the body is
-  unreachable the next repack compacts instead of extending; that bounds the
-  archive instead of letting it grow with every rebuild.
-
-The append path is exercised by `a_repack_extends_the_archive_instead_of_rebuilding_it`,
-which asserts that an unchanged frame keeps its offset and that a one-file
-change grows the archive by far less than its own size.
-- **An idle repack does no I/O.** If every path has the same size and mtime, the
-  archive is left alone entirely (0.02 s, no rewrite). This is measured, not
-  inferred: the archive's inode is unchanged afterwards.
-
-## Memory stays flat
-
-Compression is capped regardless of how large the tree is, because the cost of
-getting that wrong lands on a machine already running several builds:
-
-| case | peak RSS |
-|---|---:|
-| 239 MB single artifact | **5.8 MB** |
-| 86 MB tree, 30 artifacts | 60 MB |
-| 10 packs concurrently, 16 MB each | ~38 MB each |
-
-The large-artifact case is the one that matters: a file above the buffer
-threshold streams through a spool file instead of being read into a `Vec`, so a
-single artifact never costs its own size in memory. Before that change the same
-144 MB file peaked at 299 MB.
-
-Ten simultaneous packs therefore cost roughly 380 MB in total, not a gigabyte
-each — which is the difference between running alongside other builds and
-starving them.
-- **Cold pack scales by file, not by byte.** Threads compress distinct files in
-  parallel, so a tree dominated by one huge artifact gains less. Peak memory is
-  about `threads x largest artifact`, not the tree size.
-
-Not yet improved: the 917 MB is single-archive compression only. Identical
-artifacts are stored per archive rather than deduplicated across projects; a
-content-addressed store is the planned v2.
-
-Repacking recompresses only what changed: unchanged files reuse their compressed
-frames, so cost tracks churn rather than tree size. Restore is lossless and
-verified by `diff -r` against the live tree (0 differences).
-
-## Add to a project
-
-```sh
-cargo install cargo-compact   # needed once, so the build hook can find it
-```
-
-```toml
-[dependencies]
-cargo-compact = "0.1"
-```
-
-Adds a build-script hook that starts a one-shot daemon for the consuming
-project: it waits for the tree to idle, sweeps, packs, exits. Nothing is
-remembered and nothing is configured by hand.
-
-**The hook runs the installed binary.** A library dependency never builds this
-crate's binary, so the build script looks for `cargo-compact` in the local
-`target/<profile>/` first and then on `PATH`. If it is not installed, the hook
-prints one line and does nothing — the build still succeeds. This is why
-`cargo install` comes first above.
-
-The daemon is best-effort by design: a missing binary or a read-only target dir
-never fails the build. To make one build skip it:
-
-```sh
-CARGO_COMPACT_DISABLE=1 cargo build
-```
-
-To turn it off permanently, depend on the crate without default features:
-
-```toml
-cargo-compact = { version = "0.1", default-features = false }
-```
-
-## What happens to `target/` during a normal session
-
-With the shim in place (a `cargo` on `PATH` that points at this binary), the
-tree does not stay on disk:
-
-1. `cargo build` runs normally and writes an ordinary `target/`.
-2. After cargo exits successfully, a detached daemon packs the tree and then
-   deletes it. Only the archive remains.
-3. The next `cargo build` restores the archive first, so rustc still sees every
-   artifact at the path it expects.
-
-That is why a build can appear to "lose" its `target/` mid-session: it was
-reclaimed, and the next build puts it back. The tree is never deleted unless
-the archive has been decoded and hash-checked against it, and every archive is
-named after its target directory (`target.ccar`, `target2.ccar`), so two
-target dirs in one project cannot clobber each other.
-
-If a build is in progress when the daemon starts, the pack refuses to swap:
-coverage is re-walked after archiving, and a file that appeared or changed in
-the meantime keeps `target/` in place. A pack that fails any check leaves the
-tree exactly as it was.
-
-
-For command-line use, add an alias so the common case is one letter:
-
-```toml
-# .cargo/config.toml
-[alias]
-cx = "compact"
-```
-
-Then `cargo cx pack --swap`, `cargo cx unpack`.
-
-## CLI
-
-```sh
-cargo compact sweep                # drop artifacts not in Cargo.lock
-cargo compact pack  [--swap]       # target/ -> .cargo-compact/target.ccar
-cargo compact unpack               # restore target/
-cargo compact daemon [--detach]    # one-shot; --watch to stay
-cargo compact doctor               # paths, tool availability, threads
-cargo compact config               # merge settings into .cargo/config.toml
-```
-
-Flags: `--target-dir`, `--profile`, `--level`, `--threads`, `--quiet`,
-`--dry-run`, `--json`. Exit codes `0` ok, `2` usage, `75` busy.
-
-Answers are machine-readable:
+- **Zero dependency bloat:** `std` + `zstd` only. No `clap`, no `serde`, no `toml`.
+- **Flat RSS by design:** 128 KiB streaming chunks, same-filesystem staging (never `/tmp`), **13.2 MiB** peak RSS on cold restore, **2.7 MiB** on warm check.
+- **No cold rebuilds:** Incremental repacks append only changed frames, and `--shared` deduplicates identical artifacts across all agent worktrees.
 
 ```console
-$ cargo compact pack --json
-{"files":7091,"reused":7091,"recompressed":0,"packed_bytes":960807249}
+$ cargo test
+cargo-compact: unpacking 105.3 MiB (539 files) into target/...
+cargo-compact: unpacked 105.3 MiB (539 files) in 50 ms
+   Compiling my-crate v0.1.0 (...)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.41s
 ```
 
-`reused` and `recompressed` are per-file counts, so a repack that touched one
-file reports exactly one recompression.
+---
 
-## Tuning build output at the source
+## Why it matters for 10+ parallel workspaces
 
-`cargo compact config` merges into `.cargo/config.toml` without clobbering
-existing settings:
+Extrapolated from the reproducible **105.3 MiB** clean-build benchmark below (`./scripts/bench.sh`) across 10 identical agent worktrees (larger multi-crate projects with 1 GiB+ `target/` directories scale proportionally):
+
+| Setup across 10 worktrees | Disk used | Restore before build | Peak restore RSS |
+|---|---:|---:|---:|
+| Stock `cargo` (raw `target/` in each) | ~1.03 GiB | 0 s | — |
+| `cargo-compact` (`.ccar` per repo) | ~378 MiB (-64%) | **0.05 s** | 13.2 MiB |
+| `cargo-compact --shared` (CAS blob store) | **~29 MiB (-97%)** | **0.05 s** | 13.7 MiB |
+
+---
+
+## Pick your setup (3 ways to use it)
+
+### 1. Zero-config `cargo` shim (Recommended for agents & multi-repo workflows)
+
+Install once and shadow `cargo` on `PATH`. Every `cargo build`, `test`, `check`, `clippy`, `nextest`, `run`, or `doc` automatically restores `target/` beforehand and reclaims it in the background when `cargo` exits:
+
+```sh
+cargo install cargo-compact
+ln -sf ~/.cargo/bin/cargo-compact ~/.local/bin/cargo
+# Make sure ~/.local/bin precedes ~/.cargo/bin on PATH
+```
+
+Turn on cross-worktree deduplication across all agents:
+
+```sh
+export CARGO_COMPACT_SHARED=1
+# Optional custom cache path (default: $XDG_CACHE_HOME/cargo-compact or ~/.cache/cargo-compact)
+# export CARGO_COMPACT_STORE=/fast/nvme/cargo-compact-store
+```
+
+Verify everything is wired up:
+
+```sh
+cargo compact doctor
+```
+
+### 2. Lightweight `build.rs` hook (0 bytes in your release binary)
+
+Want compaction triggered automatically when someone builds your repo, without shipping anything in your compiled app or library? Add `cargo-compact` as a **build dependency** and call `autostart()` in `build.rs`:
 
 ```toml
-# >>> cargo-compact >>>
-[env]
-CARGO_PROFILE_DEV_DEBUG = "1"   # line-tables-only
-CARGO_INCREMENTAL = "0"
-# <<< cargo-compact <<<
+[build-dependencies]
+cargo-compact = "0.2"
 ```
 
-## For many parallel agents
+```rust
+// build.rs
+fn main() {
+    cargo_compact::autostart();
+}
+```
 
-1. One shared `CARGO_TARGET_DIR` — the kernel page cache then serves the same
-   rlib/rmeta bytes to every rustc process without copying them.
-2. `cargo compact daemon --watch` as a single serialized compactor, so
-   concurrent builds never race on packing. A single-instance lock
-   (`File::try_lock`) enforces this; the kernel drops it if a holder crashes, so
-   a crash cannot leave a stale lock behind.
-3. Lower `--level` and cap `--threads` if compaction competes with builds.
+Or add it under `[dependencies]` (`cargo-compact = "0.2"`) and skip writing a `build.rs` altogether. Either way:
+- **Zero-impact:** skips automatically on `CI=1`, `CARGO_COMPACT_DISABLE=1`, or when the `cargo` shim is already wrapping the build (`CARGO_COMPACT_SHIM_DEPTH`).
+- **Helpful, never fatal:** emits one `cargo:warning` if `cargo-compact` isn't installed yet (`cargo install cargo-compact`), and never breaks a build.
 
-No external cache daemon is required. There is no safe way to share rustc's
-heap, and none is needed: the page cache already does the sharing that matters.
+### 3. Direct CLI & scripted pipelines
 
-## Known limits
+```sh
+cargo compact sweep                         # drop artifacts absent from Cargo.lock
+cargo compact pack --swap                   # verify & compress target/ -> .cargo-compact/target.ccar, delete target/
+cargo compact pack --swap --shared          # pack into shared CAS store + delete target/
+cargo compact unpack                        # parallel streaming restore
+cargo compact daemon --watch --shared       # continuous idle watcher (experimental; see limits below)
+cargo compact gc [--dry-run]                # prune blobs from deleted agent worktrees
+cargo compact doctor                        # inspect paths, shim status, store, and daemon log
+cargo compact config                        # safely merge recommended [env] settings into .cargo/config.toml
+```
 
-- Cold pack is single-threaded (see above).
-- `--threads` is accepted and reported by `doctor` but does not yet affect
-  compression.
-- One archive per project. A content-addressed store shared across projects is
-  the planned v2, not present in v1.
+All commands accept `--target-dir`, `--profile`, `--level` (default `3`), `--threads` (default up to `4`), `--idle` (default `900`), `--shared`, `--dry-run`, `--quiet` / `-q`, and `--json`. Exit codes: `0` ok, `2` usage, `75` busy.
+
+---
+
+## How `target/` behaves (and current daemon limits)
+
+**Does `target/` still exist while compiling?**
+Yes. `rustc` and `cargo` still require real files with real mtimes inside `target/` during a build (there is no FUSE/virtual filesystem layer in v0.2). `cargo-compact` shrinks what `cargo` emits at the source via `cargo compact config` (`CARGO_PROFILE_DEV_DEBUG=1`, `CARGO_INCREMENTAL=0`), then deletes `target/` **at rest** between builds (`--swap`) so idle workspaces only keep the compacted representation on disk.
+
+**Daemon status: experimental / lightly tested**
+Core pack/unpack/sweep/CAS behavior is covered by 63 unit and integration tests, while the background daemon and `build.rs` hook still have known rough edges:
+- **Windows daemon/shim gaps:** `wait_for_exit` and `build.rs`'s `parent_pid()` are no-ops on non-Unix targets (relying on `wait_idle` + `drift_after_pack`), and the shim/daemon integration tests only run shell-scripted `cargo` stubs on Unix.
+- **`--watch` is lightly tested:** covered by a short 2-write integration test rather than multi-hour soak tests across 10+ concurrent agents, and probes `deps_mtime` for a single `--profile`.
+- **External `build.rs` soak testing:** `cargo_compact::autostart()` is unit-tested as a no-op under `CARGO_COMPACT_DISABLE=1`, not yet soak-tested inside external consumer crates.
+- **`rust-analyzer` / IDE contention:** IDE background checks (`target/flycheck0`) touch `target/` continuously and will recreate it after `--idle 0 --swap`. Use `CARGO_COMPACT_NO_RECLAIM=1` in interactive editor sessions or raise `--idle`.
+
+---
+
+## How it compares
+
+| Tool | Drops stale crates | Compresses kept tree | Cross-repo dedup | Automatic restore |
+|---|:---:|:---:|:---:|:---:|
+| `cargo clean` | deletes all | no | no | cold rebuild |
+| `cargo-sweep` | yes | no | no | n/a |
+| `sccache` | no | cache only | yes (object cache) | via compiler wrapper |
+| `cargo-compact` | **yes** | **yes (-64% single / -97% shared)** | **yes (`--shared`)** | **yes (`0.05 s` shim)** |
+
+---
+
+## Verifiable benchmarks (v0.2.0)
+
+Every number below is produced directly by the checked-in script—run it yourself on a fresh clone (or pass `/path/to/your/project` to measure a copy of your own `target/` without modifying it):
+
+```sh
+git clone https://github.com/cawqes3/cargo-compact && cd cargo-compact
+./scripts/bench.sh
+```
+
+Measured on **13th Gen Intel Core i5-13400F (16 CPU threads), `rustc 1.94.0-nightly (c61a3a44d 2025-12-09)`, NVMe, Linux**, clean debug build of `cargo-compact` (**539 files, 45 dirs, 105.3 MiB / 110,385,538 bytes** uncompressed), default `--level 3 --threads 4`:
+
+| Operation | Wall time | Peak RSS | Disk footprint |
+|---|---:|---:|---:|
+| Cold pack (`.ccar`, 4 threads) | **0.21 s** | 64.5 MiB | 37.8 MiB |
+| Idle repack (no changes) | **0.00 s** | 2.9 MiB | 37.8 MiB (unchanged) |
+| Incremental repack (1 file changed) | **0.00 s** | 7.3 MiB | 38.0 MiB (appended) |
+| Cold unpack (4 threads, full restore) | **0.05 s** | 13.2 MiB | 105.3 MiB restored |
+| Warm unpack (already current) | **0.00 s** | 2.7 MiB | — |
+| Shared CAS pack (worktree 1, `--shared --swap`) | **0.18 s** | 17.3 MiB | 28.0 MiB store |
+| Shared CAS pack (worktree 2, identical, `--shared --swap`) | **0.05 s** | 14.0 MiB | +127 KiB delta |
+| Shared CAS unpack (4 threads) | **0.05 s** | 13.7 MiB | 105.3 MiB restored |
+
+`gc` after deleting worktree 2: pruned 1 stale ref and 1 blob (`129,633` bytes), keeping `495` live blobs intact.
+
+---
+
+## Safety guarantees
+
+`target/` is **never deleted** on `--swap` unless all checks pass:
+1. **No unrepresentable entries:** symlinks and special files refuse `--swap` while still writing the archive.
+2. **Full decode & hash verification:** every frame/blob is decompressed and 64/128-bit hash-checked after `sync_all()`.
+3. **Post-pack drift check:** the tree is re-walked after verification; any file created or modified mid-pack keeps `target/` intact.
+4. **Toolchain guard:** `.toolchain` is matched against `rustc -vV` before auto-restoring so switching toolchains triggers a clean cold build instead of `E0514`.
+
+Escape hatches: `CARGO_COMPACT_DISABLE=1` (off for one run), `CARGO_COMPACT_NO_RECLAIM=1` (keep `target/`), `CARGO_COMPACT_NO_RESTORE=1` (skip auto-restore), `CARGO_COMPACT_QUIET=1` (silence hints).
 
 ## License
 
-MPL-2.0. Forking and commercial use are allowed; changes to these files stay
-under the same license. See `LICENSE`.
+MPL-2.0. See [LICENSE](LICENSE).

@@ -12,6 +12,7 @@
 use std::io::{self, Read, Write};
 
 pub const MAGIC: &[u8; 8] = b"CCARLOG1";
+pub const CAS_MAGIC: &[u8; 8] = b"CCARCAS1";
 pub const FOOTER_MAGIC: &[u8; 8] = b"CCARIDX1";
 pub const HEADER_LEN: usize = 16;
 pub const FOOTER_LEN: usize = 16;
@@ -52,29 +53,25 @@ impl Entry {
 
 const HASH_SEED: u64 = 0x9e37_79b9_7f4a_7c15;
 const HASH_MUL: u64 = 0x517c_c1b7_2722_0a95;
+const HASH2_SEED: u64 = 0xbf58_476d_1ce4_e5b9;
+const HASH2_MUL: u64 = 0x94d0_49bb_1331_11eb;
 
-/// Content hash used to decide whether a touched file still matches its
-/// archived frame.
-///
-/// FNV-1a was the first choice here and cost ~40% of compression time: it
-/// consumes one byte per round with a serial dependency, so it runs at roughly
-/// 1 GB/s. Artifacts are hundreds of megabytes, which made the hash the second
-/// most expensive thing a pack did. This folds eight bytes per round instead,
-/// keeps the same incremental contract, and is only ever compared for equality,
-/// so it does not need cryptographic strength.
+/// 128-bit streaming content hash. Lane 0 matches [`Hash64`] bit-for-bit;
+/// lane 1 uses independent constants so cross-worktree CAS collisions are
+/// negligible without pulling in a crypto crate.
 #[derive(Debug, Clone)]
-pub struct Hash64 {
-    state: u64,
-    /// Bytes that did not fill a whole word yet, so update can be called with
-    /// arbitrary chunk boundaries and still hash the same stream.
+pub struct Hash128 {
+    s0: u64,
+    s1: u64,
     tail: [u8; 8],
     tail_len: usize,
 }
 
-impl Hash64 {
+impl Hash128 {
     pub fn new() -> Self {
-        Hash64 {
-            state: HASH_SEED,
+        Hash128 {
+            s0: HASH_SEED,
+            s1: HASH2_SEED,
             tail: [0; 8],
             tail_len: 0,
         }
@@ -82,7 +79,8 @@ impl Hash64 {
 
     #[inline]
     fn mix(&mut self, word: u64) {
-        self.state = (self.state.rotate_left(5) ^ word).wrapping_mul(HASH_MUL);
+        self.s0 = (self.s0.rotate_left(5) ^ word).wrapping_mul(HASH_MUL);
+        self.s1 = (self.s1.rotate_left(13) ^ word.swap_bytes()).wrapping_mul(HASH2_MUL);
     }
 
     pub fn update(&mut self, mut bytes: &[u8]) {
@@ -109,55 +107,105 @@ impl Hash64 {
         self.tail_len = rest.len();
     }
 
-    pub fn finish(&self) -> u64 {
-        // Fold the partial word in with its length so "a" and "a\0" differ.
-        let mut h = self.state;
+    pub fn finish(&self) -> (u64, u64) {
         let mut word = [0u8; 8];
         word[..self.tail_len].copy_from_slice(&self.tail[..self.tail_len]);
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(word) ^ (self.tail_len as u64))
-            .wrapping_mul(HASH_MUL);
-        h
+        let w = u64::from_le_bytes(word);
+        let len = self.tail_len as u64;
+        let h0 = (self.s0.rotate_left(5) ^ w ^ len).wrapping_mul(HASH_MUL);
+        let h1 = (self.s1.rotate_left(13) ^ w.swap_bytes() ^ len ^ h0).wrapping_mul(HASH2_MUL);
+        (h0, h1)
     }
 }
 
-impl Default for Hash64 {
+impl Default for Hash128 {
     fn default() -> Self {
         Self::new()
     }
 }
 
-/// One-shot hash of an in-memory slice.
+/// Content hash used to decide whether a touched file still matches its
+/// archived frame. Delegates to [`Hash128`] lane 0 so it stays bit-identical
+/// across versions.
+#[derive(Debug, Clone, Default)]
+pub struct Hash64(Hash128);
+
+impl Hash64 {
+    pub fn new() -> Self {
+        Hash64(Hash128::new())
+    }
+
+    pub fn update(&mut self, bytes: &[u8]) {
+        self.0.update(bytes);
+    }
+
+    pub fn finish(&self) -> u64 {
+        self.0.finish().0
+    }
+}
+
+/// One-shot 64-bit hash of an in-memory slice.
 pub fn hash64(bytes: &[u8]) -> u64 {
-    let mut h = Hash64::new();
+    hash128(bytes).0
+}
+
+/// One-shot 128-bit hash of an in-memory slice.
+pub fn hash128(bytes: &[u8]) -> (u64, u64) {
+    let mut h = Hash128::new();
     h.update(bytes);
     h.finish()
 }
 
-fn put_u16(w: &mut Vec<u8>, v: u16) {
-    w.extend_from_slice(&v.to_le_bytes());
+/// Stream-hash a file in fixed-size chunks (64-bit).
+pub fn hash_file64(path: &std::path::Path, chunk_size: usize) -> io::Result<u64> {
+    hash_file128(path, chunk_size).map(|h| h.0)
 }
-fn put_u32(w: &mut Vec<u8>, v: u32) {
-    w.extend_from_slice(&v.to_le_bytes());
+
+/// Stream-hash a file in fixed-size chunks (128-bit), returning `((lo, hi), bytes)`.
+pub fn hash_file128_len(
+    path: &std::path::Path,
+    chunk_size: usize,
+) -> io::Result<((u64, u64), u64)> {
+    let mut f = std::fs::File::open(path)?;
+    let mut buf = vec![0u8; chunk_size.max(1)];
+    let mut h = Hash128::new();
+    let mut total = 0u64;
+    loop {
+        let n = f.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+        total += n as u64;
+    }
+    Ok((h.finish(), total))
 }
-fn put_u64(w: &mut Vec<u8>, v: u64) {
-    w.extend_from_slice(&v.to_le_bytes());
-}
-fn put_i64(w: &mut Vec<u8>, v: i64) {
-    w.extend_from_slice(&v.to_le_bytes());
+
+/// Stream-hash a file in fixed-size chunks (128-bit), keeping peak memory flat.
+pub fn hash_file128(path: &std::path::Path, chunk_size: usize) -> io::Result<(u64, u64)> {
+    hash_file128_len(path, chunk_size).map(|(h, _)| h)
 }
 
 pub fn write_header(w: &mut impl Write) -> io::Result<()> {
+    write_header_with(w, MAGIC)
+}
+
+pub fn write_header_with(w: &mut impl Write, magic: &[u8; 8]) -> io::Result<()> {
     let mut buf = Vec::with_capacity(HEADER_LEN);
-    buf.extend_from_slice(MAGIC);
+    buf.extend_from_slice(magic);
     buf.push(1); // version
     buf.extend_from_slice(&[0u8; 7]);
     w.write_all(&buf)
 }
 
 pub fn read_header(r: &mut impl Read) -> io::Result<()> {
+    read_header_with(r, MAGIC)
+}
+
+pub fn read_header_with(r: &mut impl Read, expected: &[u8; 8]) -> io::Result<()> {
     let mut buf = [0u8; HEADER_LEN];
     r.read_exact(&mut buf)?;
-    if &buf[..8] != MAGIC {
+    if &buf[..8] != expected {
         return Err(io::Error::other("not a cargo-compact archive"));
     }
     if buf[8] != 1 {
@@ -170,15 +218,15 @@ pub fn encode_index(entries: &[Entry]) -> Vec<u8> {
     let mut w = Vec::new();
     for e in entries {
         let path = e.path.as_bytes();
-        put_u16(&mut w, path.len() as u16);
+        w.extend_from_slice(&(path.len() as u16).to_le_bytes());
         w.extend_from_slice(path);
-        put_u32(&mut w, e.mode);
-        put_i64(&mut w, e.mtime_sec);
-        put_u32(&mut w, e.mtime_nsec);
-        put_u64(&mut w, e.raw_len);
-        put_u64(&mut w, e.hash);
-        put_u64(&mut w, e.comp_off);
-        put_u64(&mut w, e.comp_len);
+        w.extend_from_slice(&e.mode.to_le_bytes());
+        w.extend_from_slice(&e.mtime_sec.to_le_bytes());
+        w.extend_from_slice(&e.mtime_nsec.to_le_bytes());
+        w.extend_from_slice(&e.raw_len.to_le_bytes());
+        w.extend_from_slice(&e.hash.to_le_bytes());
+        w.extend_from_slice(&e.comp_off.to_le_bytes());
+        w.extend_from_slice(&e.comp_len.to_le_bytes());
     }
     w
 }

@@ -1,22 +1,26 @@
 //! Single-instance lock, delegated to the OS rather than to pid guessing.
 
-use crate::LOCK_FILE;
-use std::fs::{File, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::Path;
 
-/// Single-instance lock on `target/`: `File::try_lock` succeeds only if no
-/// other process holds it, and the kernel drops the lock when the holder exits.
-/// No pid file, no `/proc` polling, and a crash cannot leave a stale lock.
+/// Archive/tree I/O lock: `File::try_lock` succeeds only if no other process
+/// holds it, and the kernel drops the lock when the holder exits.
+/// Lives under `.cargo-compact/` so deleting `target/` cannot drop the inode.
 pub fn acquire_lock(target_dir: &Path) -> io::Result<Lock> {
-    open_lock(target_dir)?.try_lock_owned()
+    let abs = crate::paths::absolute(target_dir)?;
+    open_lock_at(&crate::packer::lock_path(&abs))?.try_lock_owned()
+}
+
+/// Single-instance daemon lock: held for a daemon's whole life (including waits
+/// and `--watch` loops) without blocking `unpack` on the archive I/O lock.
+pub fn acquire_daemon_lock(target_dir: &Path) -> io::Result<Lock> {
+    let abs = crate::paths::absolute(target_dir)?;
+    open_lock_at(&crate::packer::daemon_lock_path(&abs))?.try_lock_owned()
 }
 
 /// How long a restore will wait for the lock before giving up and letting the
-/// build run cold. The packer holds the lock only for the duration of one pack,
-/// but the daemon takes it *before* waiting up to ten minutes for a build to
-/// exit, so an unbounded wait here would stall every build that overlaps a
-/// daemon's wait window. Going cold costs a rebuild; blocking costs minutes.
+/// build run cold.
 const RESTORE_WAIT: std::time::Duration = std::time::Duration::from_secs(20);
 const RESTORE_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 
@@ -25,30 +29,38 @@ const RESTORE_POLL: std::time::Duration = std::time::Duration::from_millis(25);
 /// The unbounded sibling of [`acquire_write_or_skip`], which is what restore
 /// actually uses. This one exists for callers that must not proceed without
 /// the lock — notably the test that proves a second holder really waits.
-///
-/// Exclusive, not shared: two restores running at once write the same files,
-/// and `extract_file` truncates before it writes, so an interleaved pair can
-/// leave a partially written artifact. Sharing would also let a restore read
-/// the index while a pack is mid-append.
 pub fn acquire_write(target_dir: &Path) -> io::Result<Lock> {
-    let lock = open_lock(target_dir)?;
+    let abs = crate::paths::absolute(target_dir)?;
+    let lock = open_lock_at(&crate::packer::lock_path(&abs))?;
     lock.lock().map(|()| Lock { _file: lock })
 }
 
 /// Take the lock exclusively, but give up after [`RESTORE_WAIT`].
-///
-/// The timeout matters because a pack legitimately holds the lock for its whole
-/// duration, and a build waiting behind a large pack should fall back to a cold
-/// build rather than stalling for the length of it.
 pub fn acquire_write_or_skip(target_dir: &Path) -> io::Result<Option<Lock>> {
+    acquire_write_or_skip_with(target_dir, || {})
+}
+
+/// Like [`acquire_write_or_skip`], calling `on_wait` once on the first lock
+/// contention so callers can surface a clear hint instead of appearing stalled.
+pub fn acquire_write_or_skip_with(
+    target_dir: &Path,
+    mut on_wait: impl FnMut(),
+) -> io::Result<Option<Lock>> {
+    let abs = crate::paths::absolute(target_dir)?;
+    let path = crate::packer::lock_path(&abs);
     let deadline = std::time::Instant::now() + RESTORE_WAIT;
+    let mut notified = false;
     loop {
-        let lock = open_lock(target_dir)?;
+        let lock = open_lock_at(&path)?;
         match lock.try_lock() {
             Ok(()) => return Ok(Some(Lock { _file: lock })),
             Err(TryLockError::WouldBlock) => {
                 if std::time::Instant::now() >= deadline {
                     return Ok(None);
+                }
+                if !notified {
+                    on_wait();
+                    notified = true;
                 }
                 std::thread::sleep(RESTORE_POLL);
             }
@@ -57,14 +69,16 @@ pub fn acquire_write_or_skip(target_dir: &Path) -> io::Result<Option<Lock>> {
     }
 }
 
-fn open_lock(target_dir: &Path) -> io::Result<File> {
-    let path = target_dir.join(LOCK_FILE);
+fn open_lock_at(path: &Path) -> io::Result<File> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
     File::options()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&path)
+        .open(path)
 }
 
 trait TryLockOwned {

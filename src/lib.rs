@@ -11,17 +11,26 @@ pub mod cargo_config;
 mod compress;
 pub mod extract;
 pub mod format;
+mod hook;
 mod level;
 mod lockfile;
 mod packer;
-mod paths;
+pub mod paths;
+pub mod store;
 mod sweep;
 
 pub use artifact::artifact_stem;
-pub use extract::{extract_all, extract_file};
+pub use extract::{RestorePlan, extract_all, extract_all_with_progress, extract_file};
+pub use hook::autostart;
 pub use level::Level;
-pub use lockfile::{Lock, acquire_lock, acquire_write};
-pub use packer::{ARCHIVE_DIR, ARCHIVE_NAME, archive_path, pack, toolchain_matches, unpack};
+pub use lockfile::{
+    Lock, acquire_daemon_lock, acquire_lock, acquire_write, acquire_write_or_skip,
+    acquire_write_or_skip_with,
+};
+pub use packer::{
+    ARCHIVE_DIR, ARCHIVE_NAME, archive_path, daemon_lock_path, has_archive, index_path, lock_path,
+    log_path, pack, store_pointer_path, toolchain_matches, unpack, unpack_with_hints,
+};
 pub use paths::{default_threads, find_target_dir, idle_for, profile_dir};
 pub use sweep::{lock_names, normalize_crate_name, sweep};
 
@@ -67,4 +76,31 @@ impl Report {
 /// Escape a string for embedding inside a JSON string literal.
 pub fn escape(s: &str) -> String {
     s.replace('\\', "\\\\").replace('"', "\\\"")
+}
+
+/// Format a byte count into human-readable binary units (`B`, `KiB`, `MiB`, `GiB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = KIB * 1024.0;
+    const GIB: f64 = MIB * 1024.0;
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GiB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.1} MiB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.0} KiB", b / KIB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Format a duration concisely (`ms` under 1s, `s` at 1s and above).
+pub fn format_duration(d: std::time::Duration) -> String {
+    let secs = d.as_secs_f64();
+    if secs >= 1.0 {
+        format!("{secs:.2}s")
+    } else {
+        format!("{:.0} ms", secs * 1000.0)
+    }
 }

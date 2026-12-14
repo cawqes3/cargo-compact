@@ -18,19 +18,21 @@ COMMANDS:
   pack       compress target/ into .cargo-compact/target.ccar
   unpack     restore target/ from that archive
   daemon     idle watcher: sweep + pack after N idle seconds
+  gc         prune unreferenced blobs from the shared store
   doctor     print resolved paths and tool availability
   config     interactive: set debug info / incremental / shared target dir
 
 FLAGS:
   --profile <p>      default dev
   --target-dir <d>   default: found from CARGO_TARGET_DIR or nearest Cargo.toml
-  --level <1..22>    zstd level for pack, default 6
-  --threads <n>      zstd threads, default half of cores
+  --level <1..22>    zstd level for pack, default 3
+  --threads <n>      zstd threads, default up to 4
   --idle <secs>      daemon idle threshold, default 900
   --dry-run          report only, change nothing
   --swap             (pack) delete target/ after a successful pack
+  --shared           use the shared content-addressed blob store
   --json             machine-readable single line on stdout
-  --detach           (daemon) fork off, quiet
+  --detach           (daemon) fork off, logging stderr to .cargo-compact/
   --watch            (daemon) keep watching instead of one-shot
   --quiet            suppress human output
   -h, --help
@@ -64,7 +66,7 @@ fn main() -> ExitCode {
         _ => 0,
     };
     if skip > 0 {
-        return cli::commands::shim(raw.into_iter().skip(skip));
+        return cli::shim::shim(raw.into_iter().skip(skip));
     }
 
     let (args, flags) = match parse(std::env::args()) {
@@ -87,9 +89,13 @@ fn main() -> ExitCode {
         print!("{HELP}");
         return ExitCode::SUCCESS;
     }
+    if args.cmd.as_ref() == "gc" {
+        return cli::commands::gc_cmd(&flags);
+    }
     let target_dir = match args
         .target_dir
-        .clone()
+        .as_deref()
+        .map(std::path::Path::to_path_buf)
         .or_else(|| find_target_dir(&std::env::current_dir().unwrap_or_default()))
     {
         Some(d) => d,
@@ -99,14 +105,14 @@ fn main() -> ExitCode {
         }
     };
     // `unpack` exists precisely to recreate a missing target dir, so it is exempt.
-    if !target_dir.is_dir() && args.cmd != "unpack" {
+    if !target_dir.is_dir() && args.cmd.as_ref() != "unpack" {
         eprintln!(
             "cargo-compact: target dir does not exist: {}",
             target_dir.display()
         );
         return ExitCode::from(2);
     }
-    let profile = args.profile.clone().unwrap_or_else(|| "dev".into());
-    let profile = cli::commands::resolve_profile(&target_dir, &profile);
+    let profile = args.profile.as_deref().unwrap_or("dev");
+    let profile = cli::commands::resolve_profile(&target_dir, profile);
     cli::commands::run(&args.cmd, &target_dir, &profile, &args, &flags)
 }

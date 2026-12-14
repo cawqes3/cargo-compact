@@ -30,20 +30,47 @@ fn stem(target_dir: &Path) -> String {
         .unwrap_or_else(|| "target".to_string())
 }
 
-/// Where the archive for `target_dir` lives.
-pub fn archive_path(target_dir: &Path) -> PathBuf {
+/// Sidecar path inside `<project>/.cargo-compact/<stem>.<ext>`.
+fn sidecar_path(target_dir: &Path, ext: &str) -> PathBuf {
     let project = target_dir.parent().unwrap_or(target_dir);
     project
         .join(ARCHIVE_DIR)
-        .join(format!("{}.ccar", stem(target_dir)))
+        .join(format!("{}.{ext}", stem(target_dir)))
+}
+
+/// Where the archive for `target_dir` lives.
+pub fn archive_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "ccar")
+}
+
+/// Where the shared-CAS index for `target_dir` lives.
+pub fn index_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "ccidx")
+}
+
+/// Where the shared-CAS store root for `target_dir` is recorded.
+pub fn store_pointer_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "store")
+}
+
+/// Where the archive/tree I/O lock for `target_dir` lives.
+pub fn lock_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "lock")
+}
+
+/// Where the single-instance daemon lock for `target_dir` lives.
+pub fn daemon_lock_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "daemon.lock")
+}
+
+/// Where detached daemon stderr output for `target_dir` is written.
+pub fn log_path(target_dir: &Path) -> PathBuf {
+    sidecar_path(target_dir, "log")
 }
 
 /// Sidecar next to the archive: `<archive dir>/<target dir>.toolchain`.
 fn toolchain_path(target_dir: &Path) -> PathBuf {
-    let project = target_dir.parent().unwrap_or(target_dir);
-    project
-        .join(ARCHIVE_DIR)
-        .join(format!("{}.toolchain", stem(target_dir)))
+    sidecar_path(target_dir, "toolchain")
 }
 
 /// The rustc that built the tree, as cargo itself recorded it.
@@ -203,7 +230,7 @@ pub fn pack(target_dir: &Path, level: Level, threads: u32, swap: bool) -> io::Re
 /// file cannot be restored. Deleting the tree anyway is how a build silently
 /// loses files the archive never held; the archive itself is still written, so
 /// the next pack starts from what is there.
-fn refuse_incomplete(stats: &PackStats) -> io::Result<()> {
+pub(crate) fn refuse_incomplete(stats: &PackStats) -> io::Result<()> {
     if stats.unsupported == 0 {
         return Ok(());
     }
@@ -279,7 +306,7 @@ fn publish(staged: &Path, out: &Path) -> io::Result<()> {
 ///
 /// Read from cargo's own `.rustc_info.json`: the pack has no idea which
 /// toolchain a `+1.97` or `rust-toolchain.toml` selected, and cargo does.
-fn record_toolchain(target_dir: &Path) {
+pub(crate) fn record_toolchain(target_dir: &Path) {
     if let Some(id) = packed_toolchain(target_dir) {
         write_toolchain(target_dir, &id);
     }
@@ -335,7 +362,7 @@ fn prove_recoverable(target_dir: &Path, out: &Path, threads: u32) -> io::Result<
 
 /// Rename before deleting: atomic, and on Windows a still-open file only delays
 /// cleanup rather than failing the swap.
-fn delete_tree(target_dir: &Path) -> io::Result<()> {
+pub(crate) fn delete_tree(target_dir: &Path) -> io::Result<()> {
     let doomed = target_dir.with_extension("cargo-compact-removing");
     fs::rename(target_dir, &doomed)?;
     if let Err(e) = fs::remove_dir_all(&doomed) {
@@ -347,30 +374,39 @@ fn delete_tree(target_dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// True when either a local `.ccar` archive or a shared `.ccidx` index exists.
+pub fn has_archive(target_dir: &Path) -> bool {
+    archive_path(target_dir).is_file() || index_path(target_dir).is_file()
+}
+
 /// Restore `target/` from the archive. Returns the number of files written.
 ///
 /// Holds the lock exclusively for the duration. Restore both reads the archive
 /// and writes the tree, so running it alongside a pack (which appends in place)
 /// or alongside another restore corrupts what it produces.
 pub fn unpack(target_dir: &Path) -> io::Result<u64> {
+    unpack_with_hints(target_dir, || {}, |_| {}).map(|p| p.files)
+}
+
+/// Like [`unpack`], invoking `on_wait` on lock contention and `on_start(plan)`
+/// right before decompressing missing or changed files.
+pub fn unpack_with_hints(
+    target_dir: &Path,
+    on_wait: impl FnMut(),
+    on_start: impl FnOnce(crate::extract::RestorePlan),
+) -> io::Result<crate::extract::RestorePlan> {
     let target_dir = &crate::paths::absolute(target_dir)?;
     let archive = archive_path(target_dir);
-    if !archive.is_file() {
+    let idx = index_path(target_dir);
+    if !archive.is_file() && !idx.is_file() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
             format!("no archive at {}", archive.display()),
         ));
     }
-    // The lock file lives inside target/, which may not exist yet. Creating the
-    // directory first is also a precondition for restoring into it, so this is
-    // the same step either way.
-    fs::create_dir_all(target_dir)?;
-    let _write = match crate::lockfile::acquire_write_or_skip(target_dir)? {
+    let use_shared = should_use_shared(&idx, &archive);
+    let _write = match crate::lockfile::acquire_write_or_skip_with(target_dir, on_wait)? {
         Some(lock) => lock,
-        // A holder is busy with something longer than a pack — the daemon waits
-        // on a build pid while locked. Restoring an archive the packer may be
-        // rewriting is not worth corrupting, and stalling the build is worse
-        // than compiling cold, so skip the restore entirely.
         None => {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
@@ -378,5 +414,38 @@ pub fn unpack(target_dir: &Path) -> io::Result<u64> {
             ));
         }
     };
-    crate::extract::extract_all(&archive, target_dir, true)
+    fs::create_dir_all(target_dir)?;
+    let threads = crate::paths::default_threads();
+    if use_shared {
+        let store = resolve_store_for_unpack(target_dir)?;
+        crate::store::unpack_shared(target_dir, &store, threads, on_start)
+    } else {
+        crate::extract::extract_all_with_progress(&archive, target_dir, true, threads, on_start)
+    }
+}
+
+fn should_use_shared(idx: &Path, archive: &Path) -> bool {
+    if !idx.is_file() {
+        return false;
+    }
+    if !archive.is_file() {
+        return true;
+    }
+    let idx_t = fs::metadata(idx).and_then(|m| m.modified()).ok();
+    let arch_t = fs::metadata(archive).and_then(|m| m.modified()).ok();
+    match (idx_t, arch_t) {
+        (Some(i), Some(a)) => i >= a,
+        _ => true,
+    }
+}
+
+fn resolve_store_for_unpack(target_dir: &Path) -> io::Result<PathBuf> {
+    if let Ok(text) = fs::read_to_string(store_pointer_path(target_dir)) {
+        let trimmed = text.trim();
+        if !trimmed.is_empty() {
+            return Ok(PathBuf::from(trimmed));
+        }
+    }
+    crate::store::default_store_dir()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "no shared store configured"))
 }

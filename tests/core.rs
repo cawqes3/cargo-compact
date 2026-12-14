@@ -115,12 +115,13 @@ fn sweep_dry_run_changes_nothing() {
 #[test]
 fn lock_is_exclusive_and_releases() {
     let root = std::env::temp_dir().join(format!("cc-lockfile-{}", std::process::id()));
-    fs::create_dir_all(&root).unwrap();
+    let target = root.join("target");
+    fs::create_dir_all(&target).unwrap();
     {
-        let _l = acquire_lock(&root).unwrap();
-        assert!(acquire_lock(&root).is_err());
+        let _l = acquire_lock(&target).unwrap();
+        assert!(acquire_lock(&target).is_err());
     }
-    let _l = acquire_lock(&root).unwrap();
+    let _l = acquire_lock(&target).unwrap();
     let _ = fs::remove_dir_all(&root);
 }
 
@@ -299,4 +300,23 @@ fn empty_pack_keeps_the_previous_archive_intact() {
         "staged archive left behind"
     );
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn format_bytes_and_duration_are_human_readable() {
+    use std::time::Duration;
+    assert_eq!(format_bytes(512), "512 B");
+    assert_eq!(format_bytes(4096), "4 KiB");
+    assert_eq!(format_bytes(15 * 1024 * 1024), "15.0 MiB");
+    assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.00 GiB");
+
+    assert_eq!(format_duration(Duration::from_millis(270)), "270 ms");
+    assert_eq!(format_duration(Duration::from_millis(1250)), "1.25s");
+}
+
+#[test]
+fn autostart_is_safe_noop_when_disabled() {
+    // Runs under CARGO_COMPACT_DISABLE=1 in tests; verifies the public build.rs
+    // hook can be invoked cleanly without panicking or failing.
+    cargo_compact::autostart();
 }

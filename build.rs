@@ -16,8 +16,10 @@ use std::process::{Command, Stdio};
 fn main() {
     println!("cargo:rerun-if-env-changed=CARGO_COMPACT_DISABLE");
     println!("cargo:rerun-if-env-changed=CARGO_COMPACT_AUTOSTART");
+    println!("cargo:rerun-if-env-changed=CARGO_COMPACT_SHIM_DEPTH");
+    println!("cargo:rerun-if-env-changed=CI");
 
-    if std::env::var_os("CARGO_COMPACT_DISABLE").is_some() || !enabled() {
+    if is_disabled() || !enabled() {
         return;
     }
 
@@ -28,7 +30,9 @@ fn main() {
     // is a copy installed on PATH by `cargo install cargo-compact`. Local target
     // dirs are checked first for the case where it is built as a workspace bin.
     let Some(exe) = find_exe(&target_dir).or_else(on_path) else {
-        eprintln!("cargo-compact: not installed; skipping autostart (cargo install cargo-compact)");
+        println!(
+            "cargo:warning=cargo-compact: binary not found — run `cargo install cargo-compact` to enable background compaction"
+        );
         return;
     };
 
@@ -66,6 +70,9 @@ fn main() {
     let mut cmd = Command::new(&exe);
     cmd.args(["daemon", "--detach", "--idle", "0", "--target-dir"])
         .arg(&target_dir);
+    if shared_enabled() {
+        cmd.arg("--shared");
+    }
     // Deletion needs two things at once: something that will put the tree back
     // (the shim shadowing `cargo` on PATH) and proof that this build has exited
     // (`--wait-pid` against cargo's own pid). Either one missing turns a reclaim
@@ -132,26 +139,45 @@ fn shim_installed(exe: &Path) -> bool {
         .map(|d| d.join(shim))
         .find(|p| p.is_file())
         .and_then(|p| p.canonicalize().ok())
-        .is_some_and(|hit| hit == me)
+        .is_some_and(|hit| {
+            hit == me
+                || hit
+                    .file_stem()
+                    .is_some_and(|s| s == "cargo-compact" || s == "cargo_compact")
+        })
 }
 
-/// This build script's parent, which cargo spawns us from: the process whose
-/// exit marks the end of the build. `proc/self/stat` field 4 is the ppid; the
-/// comm field can contain spaces and parentheses, so parse after the last ')'.
+/// Parent process ID on Unix (`getppid(2)` works on both Linux and macOS).
+#[cfg(unix)]
 fn parent_pid() -> Option<u32> {
-    #[cfg(target_os = "linux")]
-    {
-        let stat = std::fs::read_to_string("/proc/self/stat").ok()?;
-        let rest = &stat[stat.rfind(')')? + 1..];
-        // Fields after comm: state ppid ... — ppid is the second token.
-        rest.split_whitespace().nth(1)?.parse().ok()
+    unsafe extern "C" {
+        fn getppid() -> i32;
     }
-    #[cfg(not(target_os = "linux"))]
+    // SAFETY: `getppid(2)` has no preconditions and cannot fail.
+    let pid = unsafe { getppid() };
+    (pid > 1).then_some(pid as u32)
+}
+
+#[cfg(not(unix))]
+fn parent_pid() -> Option<u32> {
+    None
+}
+
+fn is_disabled() -> bool {
+    if std::env::var_os("CARGO_COMPACT_DISABLE").is_some()
+        || std::env::var_os("CARGO_COMPACT_SHIM_DEPTH").is_some()
     {
-        // No portable parent-pid probe without a dependency; the daemon then
-        // falls back to the settle check, which never deletes a busy tree.
-        None
+        return true;
     }
+    std::env::var_os("CI").is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
+}
+
+fn shared_enabled() -> bool {
+    if std::env::var_os("CARGO_COMPACT_STORE").is_some_and(|v| !v.is_empty()) {
+        return true;
+    }
+    std::env::var_os("CARGO_COMPACT_SHARED")
+        .is_some_and(|v| !v.is_empty() && v != "0" && v != "false")
 }
 
 /// On unless the crate was pulled in with `default-features = false`.
