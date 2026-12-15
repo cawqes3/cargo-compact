@@ -50,6 +50,8 @@ fn shim_cmd(root: &Path) -> Command {
     ] {
         cmd.env_remove(var);
     }
+    // Tests exercise reclaim mechanics, not the 30-minute production delay.
+    cmd.env("CARGO_COMPACT_IDLE", "0");
     cmd
 }
 

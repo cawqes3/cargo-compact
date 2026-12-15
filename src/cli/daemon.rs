@@ -278,23 +278,33 @@ fn wait_for_exit(_pid: u32) -> bool {
 }
 
 fn wait_idle(t: &Path, profile: &str, idle: Duration, f: &Flags) -> bool {
-    let budget = if f.watch() { SETTLE * 40 } else { SETTLE };
-    let deadline = Instant::now() + budget;
+    let settle = if f.watch() { SETTLE * 40 } else { SETTLE };
     let quiet_for = idle.max(POLL * 2);
+    // Long idle windows need no fast polling; each probe walks `deps/`.
+    let poll = (quiet_for / 30).clamp(IDLE_POLL, Duration::from_secs(30));
+    let window = quiet_for + settle;
+    let mut seen = paths::deps_mtime(t, profile);
+    let mut deadline = Instant::now() + window;
     loop {
         if idle_for(t, profile, quiet_for) {
             return true;
+        }
+        // Activity slides the deadline, so a long idle wait survives builds.
+        let now_seen = paths::deps_mtime(t, profile);
+        if now_seen != seen {
+            seen = now_seen;
+            deadline = Instant::now() + window;
         }
         if Instant::now() >= deadline {
             if !f.quiet() {
                 eprintln!(
                     "cargo-compact: tree still busy after {}s, skipping",
-                    budget.as_secs()
+                    window.as_secs()
                 );
             }
             return false;
         }
-        std::thread::sleep(IDLE_POLL);
+        std::thread::sleep(poll);
     }
 }
 
