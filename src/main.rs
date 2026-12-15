@@ -30,6 +30,7 @@ FLAGS:
   --idle <secs>      daemon idle threshold, default 900
   --dry-run          report only, change nothing
   --swap             (pack) delete target/ after a successful pack
+  --keep             (daemon) keep target/ after packing; the daemon deletes it by default
   --shared           use the shared content-addressed blob store
   --json             machine-readable single line on stdout
   --detach           (daemon) fork off, logging stderr to .cargo-compact/

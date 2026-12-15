@@ -110,7 +110,7 @@ pub fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
         if !f.quiet() {
             eprintln!(
                 "cargo-compact: dry run; would pack{}{} for {}",
-                if f.swap() { " and swap" } else { "" },
+                if f.daemon_swap() { " and swap" } else { "" },
                 a.wait_pid
                     .map(|p| format!(" after pid {p}"))
                     .unwrap_or_default(),
@@ -174,12 +174,12 @@ fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
     let level = a.level.unwrap_or_default();
     let res = if f.shared() || store::shared_enabled() {
         if let Some(store_dir) = store::default_store_dir() {
-            store::pack_shared(t, &store_dir, level, threads, f.swap()).map(|_| ())
+            store::pack_shared(t, &store_dir, level, threads, f.daemon_swap()).map(|_| ())
         } else {
-            pack(t, level, threads, f.swap()).map(|_| ())
+            pack(t, level, threads, f.daemon_swap()).map(|_| ())
         }
     } else {
-        pack(t, level, threads, f.swap()).map(|_| ())
+        pack(t, level, threads, f.daemon_swap()).map(|_| ())
     };
     match res {
         Ok(()) => {}
@@ -357,8 +357,8 @@ fn detach(t: &Path, profile: &str, a: &Args, idle: Duration, f: &Flags) -> ExitC
     if f.quiet() {
         cmd.arg("--quiet");
     }
-    if f.swap() {
-        cmd.arg("--swap");
+    if !f.daemon_swap() {
+        cmd.arg("--keep");
     }
     if f.shared() {
         cmd.arg("--shared");
