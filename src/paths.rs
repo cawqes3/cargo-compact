@@ -75,5 +75,25 @@ pub fn default_threads() -> u32 {
     n.clamp(1, MAX_PACK_THREADS)
 }
 
+/// Workers for restoring an archive. Unlike packing, unpacking streams each
+/// file through a small buffer, so extra workers cost ~2 MB each, and they
+/// scale on filesystems that can absorb the writes (tmpfs: 4 workers 2.2 s,
+/// 16 workers 1.1 s for 7.4 GiB). `CARGO_COMPACT_UNPACK_THREADS` overrides.
+pub fn default_unpack_threads() -> u32 {
+    if let Some(n) = std::env::var("CARGO_COMPACT_UNPACK_THREADS")
+        .ok()
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        return n.clamp(1, MAX_UNPACK_THREADS);
+    }
+    let n = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(2) as u32;
+    n.clamp(1, MAX_UNPACK_THREADS)
+}
+
+/// Upper bound for [`default_unpack_threads`].
+pub const MAX_UNPACK_THREADS: u32 = 16;
+
 /// Most compression workers used by default. See [`default_threads`].
 pub const MAX_PACK_THREADS: u32 = 4;

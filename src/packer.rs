@@ -459,7 +459,7 @@ pub fn unpack_with_hints(
         }
     };
     fs::create_dir_all(target_dir)?;
-    let threads = crate::paths::default_threads();
+    let threads = crate::paths::default_unpack_threads();
     if use_shared {
         let store = resolve_store_for_unpack(target_dir)?;
         crate::store::unpack_shared(target_dir, &store, threads, on_start)

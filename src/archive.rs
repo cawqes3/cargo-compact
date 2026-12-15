@@ -442,6 +442,9 @@ pub(crate) fn pack_dir_with_probe(
         // to delete the only other copy, so it must know the archive is not
         // provably on disk. (A directory with mode 0300 lets the rename succeed
         // but denies the open.)
+        // Windows cannot open a directory as a plain file (it needs
+        // FILE_FLAG_BACKUP_SEMANTICS), and NTFS journals the rename itself.
+        #[cfg(unix)]
         if let Some(parent) = archive.parent() {
             let dir = File::open(parent).map_err(|e| {
                 io::Error::other(format!(

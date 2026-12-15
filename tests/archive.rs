@@ -878,3 +878,22 @@ fn repack_after_deletion_reclaims_removed_files() {
     );
     let _ = fs::remove_dir_all(&d);
 }
+
+/// A fresh restore root that sits under a symlinked directory (macOS `/var` ->
+/// `/private/var`) must not be mistaken for an escape.
+#[cfg(unix)]
+#[test]
+fn restore_into_new_dir_under_symlinked_parent() {
+    let d = scratch("symroot");
+    write(&d, "a.bin", b"payload");
+    let arch = d.join("a.ccar");
+    pack_dir(&d.join("tree"), &arch, Level::new(3), 1, None).unwrap();
+
+    let real = d.join("real");
+    fs::create_dir_all(&real).unwrap();
+    let link = d.join("link");
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    extract_all(&arch, &link.join("restored"), false).unwrap();
+    assert_eq!(fs::read(real.join("restored/a.bin")).unwrap(), b"payload");
+    let _ = fs::remove_dir_all(&d);
+}

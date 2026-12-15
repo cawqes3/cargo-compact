@@ -2,7 +2,7 @@
 
 use crate::archive::read_index;
 use crate::format::{self, Entry};
-use crate::paths::{MAX_PACK_THREADS, default_threads};
+use crate::paths::{MAX_UNPACK_THREADS, default_unpack_threads};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -25,8 +25,14 @@ pub struct RestorePlan {
 /// Restore every entry into `root`. Skips files that already match, which is
 /// what makes repeated unpacking cheap.
 pub fn extract_all(archive: &Path, root: &Path, skip_identical: bool) -> io::Result<u64> {
-    extract_all_with_progress(archive, root, skip_identical, default_threads(), |_| {})
-        .map(|p| p.files)
+    extract_all_with_progress(
+        archive,
+        root,
+        skip_identical,
+        default_unpack_threads(),
+        |_| {},
+    )
+    .map(|p| p.files)
 }
 
 /// Restore every entry into `root` in parallel, invoking `on_start(plan)` when at
@@ -72,7 +78,7 @@ pub fn extract_all_with_progress(
 }
 
 fn extract_batch(archive: &Path, todo: &[(Entry, PathBuf)], threads: u32) -> io::Result<u64> {
-    let workers = (threads.clamp(1, MAX_PACK_THREADS) as usize).min(todo.len());
+    let workers = (threads.clamp(1, MAX_UNPACK_THREADS) as usize).min(todo.len());
     if workers == 1 {
         let mut f = File::open(archive)?;
         for (e, dest) in todo {
@@ -156,6 +162,29 @@ pub(crate) fn safe_join(root: &Path, rel: &Path) -> io::Result<PathBuf> {
     Ok(root.join(rel))
 }
 
+/// Canonicalize the longest existing prefix of `path` and re-append the rest.
+///
+/// A root that does not exist yet (fresh restore) must still be compared in
+/// canonical form: on macOS `/var` is a symlink to `/private/var`, so a raw
+/// root would never match the canonicalized ancestor and every restore into a
+/// new directory under a temp dir was refused.
+fn canonicalize_lenient(path: &Path) -> PathBuf {
+    let mut missing = Vec::new();
+    let mut probe = path;
+    loop {
+        if let Ok(real) = probe.canonicalize() {
+            return missing.iter().rev().fold(real, |acc, c| acc.join(c));
+        }
+        match (probe.parent(), probe.file_name()) {
+            (Some(parent), Some(name)) => {
+                missing.push(name);
+                probe = parent;
+            }
+            _ => return path.to_path_buf(),
+        }
+    }
+}
+
 /// Ensure `dir` resolves to somewhere under `root`. `dir` may not exist yet, so
 /// walk up to the nearest existing ancestor and check that instead.
 ///
@@ -164,7 +193,7 @@ pub(crate) fn safe_join(root: &Path, rel: &Path) -> io::Result<PathBuf> {
 /// there is no symlink to be redirected by. Only an existing ancestor that is
 /// *below* `root` and resolves outside it is an escape.
 pub(crate) fn ensure_inside(root: &Path, dir: &Path) -> io::Result<()> {
-    let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
+    let root = canonicalize_lenient(root);
     let mut probe = dir;
     loop {
         match probe.canonicalize() {

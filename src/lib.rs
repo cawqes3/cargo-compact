@@ -32,7 +32,7 @@ pub use packer::{
     index_path, lock_path, log_path, pack, store_pointer_path, toolchain_matches, unpack,
     unpack_with_hints,
 };
-pub use paths::{default_threads, find_target_dir, idle_for, profile_dir};
+pub use paths::{default_threads, default_unpack_threads, find_target_dir, idle_for, profile_dir};
 pub use sweep::{lock_names, normalize_crate_name, sweep};
 
 /// Name of the single-instance lock file inside the target dir.

@@ -85,12 +85,18 @@ zstd-3 **265 MiB** -> delta **189 MiB**. That is **76 MiB of a 3,270 MiB
 archive (2.3 %)** for an archive-format change and an unpack dependency order.
 Generation sweeping already removed most of what delta would have saved.
 
-### 7. More unpack threads — rejected
-Warm unpack of a 7.4 GiB / 26k-file tree (btrfs `compress=zstd:1`, NVMe, 16 cores),
-`CARGO_COMPACT_UNPACK_THREADS` prototype: 4 threads 7.19 s, 8 threads 6.59 s,
-16 threads 6.71 s (RSS 23 -> 56 MB). Baseline `cp --reflink=never -r` of the same
-files: 7.27 s. Unpack is already at the filesystem's write speed, so the change
-was reverted. Fewer bytes written (partial restore) is the only way down.
+### 7. More unpack threads — kept (filesystem-dependent)
+Warm unpack of the same 7.4 GiB / 26k-file tree, 16 cores:
+
+| target fs | 1 thread | 4 threads (old cap) | 16 threads |
+|---|---|---|---|
+| tmpfs | 8.18 s | 2.20 s | **1.11 s** |
+| btrfs `compress=zstd:1` NVMe | - | 7.19 s | 6.71 s (8 threads: 6.59 s) |
+
+On btrfs the write path is the limit: `cp -r` of the files 7.27 s, four parallel
+raw 1.8 GB writers 12.7 s. RSS grows 23 -> 56 MB. The old cap of 4 was inherited
+from the pack path (where it bounds compression memory) and never measured for
+unpack. Default is now `min(cores, 16)`.
 
 ## Compile-time debuginfo (`cargo compact config`)
 This crate's own `cargo test --all-targets` target dir, tar + zstd 3:

@@ -8,7 +8,7 @@ use crate::extract::{
 };
 use crate::format::{self, Entry};
 use crate::packer::index_path;
-use crate::paths::MAX_PACK_THREADS;
+use crate::paths::MAX_UNPACK_THREADS;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -55,7 +55,7 @@ pub fn unpack_shared(
 }
 
 fn extract_shared_batch(store: &Path, todo: &[(Entry, PathBuf)], threads: u32) -> io::Result<u64> {
-    let workers = (threads.clamp(1, MAX_PACK_THREADS) as usize).min(todo.len());
+    let workers = (threads.clamp(1, MAX_UNPACK_THREADS) as usize).min(todo.len());
     let next = AtomicUsize::new(0);
     let failure: Mutex<Option<io::Error>> = Mutex::new(None);
     std::thread::scope(|s| {
