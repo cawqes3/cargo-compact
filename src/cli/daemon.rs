@@ -16,10 +16,72 @@ const WAIT_BUDGET: Duration = Duration::from_secs(600);
 /// How long a one-shot daemon waits for the tree to settle before giving up.
 const SETTLE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(200);
-const WATCH_POLL: Duration = Duration::from_millis(500);
+/// Idle probing walks `deps/`, so it runs far less often than `POLL`.
+const IDLE_POLL: Duration = Duration::from_secs(2);
+const WATCH_POLL: Duration = Duration::from_secs(2);
+/// Packing threads for the background daemon; it must stay unobtrusive.
+const DAEMON_THREADS: u32 = 2;
 const ESRCH: i32 = 3;
 
+/// Drop CPU and I/O priority so the daemon never competes with foreground work.
+/// Threads spawned later inherit both, so this runs before any worker starts.
+#[cfg(target_os = "linux")]
+fn be_nice() {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn syscall(num: i64, ...) -> i64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_IOPRIO_SET: i64 = 251;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_IOPRIO_SET: i64 = 30;
+    // SAFETY: both calls only adjust this process's own scheduling hints.
+    unsafe {
+        setpriority(0, 0, 19);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        syscall(SYS_IOPRIO_SET, 1i64, 0i64, 3i64 << 13); // IOPRIO_CLASS_IDLE
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn be_nice() {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: only adjusts this process's own scheduling hints.
+    unsafe {
+        setpriority(0, 0, 19);
+        // macOS: PRIO_DARWIN_PROCESS + PRIO_DARWIN_BG also throttles disk I/O.
+        #[cfg(target_os = "macos")]
+        setpriority(4, 0, 0x1000);
+    }
+}
+
+#[cfg(windows)]
+fn be_nice() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(process: isize, class: u32) -> i32;
+    }
+    const PROCESS_MODE_BACKGROUND_BEGIN: u32 = 0x0010_0000; // CPU + I/O + memory
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    // SAFETY: only adjusts the current process's own priority class.
+    unsafe {
+        let me = GetCurrentProcess();
+        if SetPriorityClass(me, PROCESS_MODE_BACKGROUND_BEGIN) == 0 {
+            SetPriorityClass(me, IDLE_PRIORITY_CLASS);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn be_nice() {}
+
 pub fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
+    if !f.detach() {
+        be_nice();
+    }
     let idle = Duration::from_secs(a.idle.unwrap_or(DEFAULT_IDLE_SECS));
     if f.detach() {
         return detach(t, profile, a, idle, f);
@@ -106,7 +168,7 @@ fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
             rep.removed_bytes as f64 / MIB
         );
     }
-    let threads = a.threads.unwrap_or_else(default_threads);
+    let threads = a.threads.unwrap_or(DAEMON_THREADS);
     let level = a.level.unwrap_or_default();
     let res = if f.shared() || store::shared_enabled() {
         if let Some(store_dir) = store::default_store_dir() {
@@ -131,11 +193,18 @@ fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
 fn activity_stamp(t: &Path, profile: &str) -> (bool, Option<SystemTime>) {
     let exists = t.is_dir();
     let mtime = if exists {
-        paths::deps_mtime(t, profile).or_else(|| newest_entry_mtime(t))
+        deps_dir_mtime(t, profile).or_else(|| newest_entry_mtime(t))
     } else {
         None
     };
     (exists, mtime)
+}
+
+/// One `stat` of `deps/`: its mtime moves whenever a build adds or renames
+/// an artifact, so watch mode needn't stat every file each poll.
+fn deps_dir_mtime(t: &Path, profile: &str) -> Option<SystemTime> {
+    let deps = t.join(paths::profile_dir(profile)).join("deps");
+    std::fs::metadata(deps).ok()?.modified().ok()
 }
 
 fn newest_entry_mtime(t: &Path) -> Option<SystemTime> {
@@ -210,7 +279,7 @@ fn wait_idle(t: &Path, profile: &str, idle: Duration, f: &Flags) -> bool {
             }
             return false;
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(IDLE_POLL);
     }
 }
 
