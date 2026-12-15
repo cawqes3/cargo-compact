@@ -11,6 +11,7 @@ use std::time::{Duration, Instant, SystemTime};
 /// Default seconds a tree must be untouched before the daemon acts.
 const DEFAULT_IDLE_SECS: u64 = 900;
 /// How long to wait for the spawning build to finish before giving up.
+#[cfg(unix)]
 const WAIT_BUDGET: Duration = Duration::from_secs(600);
 /// How long a one-shot daemon waits for the tree to settle before giving up.
 const SETTLE: Duration = Duration::from_secs(30);

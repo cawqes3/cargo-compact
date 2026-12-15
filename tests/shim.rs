@@ -1,3 +1,5 @@
+#![cfg(unix)]
+
 use cargo_compact::{Level, archive_path, pack};
 use std::fs;
 use std::path::{Path, PathBuf};
