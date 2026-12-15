@@ -19,6 +19,8 @@ const POLL: Duration = Duration::from_millis(200);
 /// Idle probing walks `deps/`, so it runs far less often than `POLL`.
 const IDLE_POLL: Duration = Duration::from_secs(2);
 const WATCH_POLL: Duration = Duration::from_secs(2);
+/// Every Nth watch poll does a full per-file scan (~30s) to catch in-place rewrites.
+const FULL_SCAN_EVERY: u32 = 15;
 /// Packing threads for the background daemon; it must stay unobtrusive.
 const DAEMON_THREADS: u32 = 2;
 const ESRCH: i32 = 3;
@@ -193,7 +195,7 @@ fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
 fn activity_stamp(t: &Path, profile: &str) -> (bool, Option<SystemTime>) {
     let exists = t.is_dir();
     let mtime = if exists {
-        deps_dir_mtime(t, profile).or_else(|| newest_entry_mtime(t))
+        paths::deps_mtime(t, profile).or_else(|| newest_entry_mtime(t))
     } else {
         None
     };
@@ -220,13 +222,26 @@ fn newest_entry_mtime(t: &Path) -> Option<SystemTime> {
 }
 
 fn wait_for_change(t: &Path, profile: &str, prev: (bool, Option<SystemTime>)) {
+    // Cheap probe: one stat of `deps/`, catches added or renamed artifacts.
+    // Full probe: stats every file, catches in-place overwrites; run rarely.
+    let dir_prev = deps_dir_mtime(t, profile);
+    let mut until_full = FULL_SCAN_EVERY;
     loop {
         std::thread::sleep(WATCH_POLL);
         if !t.is_dir() {
             continue;
         }
-        let now = activity_stamp(t, profile);
-        if now != prev || !has_archive(t) {
+        until_full -= 1;
+        if deps_dir_mtime(t, profile) != dir_prev {
+            return;
+        }
+        if until_full == 0 {
+            until_full = FULL_SCAN_EVERY;
+            if activity_stamp(t, profile) != prev {
+                return;
+            }
+        }
+        if !has_archive(t) {
             return;
         }
     }
