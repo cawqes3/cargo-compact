@@ -286,11 +286,16 @@ fn exec(
     ExitCode::from(status.code().unwrap_or(1).clamp(0, EXIT_CLAMP) as u8)
 }
 
+/// Wait this long after the last build activity before deleting `target/`.
+/// Reclaiming immediately makes the next build pay a full restore, which costs
+/// seconds per GiB and was measured at 7.4x slower builds (BLOCKERS.md #1).
+const DEFAULT_RECLAIM_IDLE_SECS: u64 = 1800;
+
 fn spawn_idle_secs() -> u64 {
     std::env::var("CARGO_COMPACT_IDLE")
         .ok()
         .and_then(|v| v.trim().parse().ok())
-        .unwrap_or(0)
+        .unwrap_or(DEFAULT_RECLAIM_IDLE_SECS)
 }
 
 fn spawn_reclaim(t: &Path) {

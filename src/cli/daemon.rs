@@ -16,10 +16,74 @@ const WAIT_BUDGET: Duration = Duration::from_secs(600);
 /// How long a one-shot daemon waits for the tree to settle before giving up.
 const SETTLE: Duration = Duration::from_secs(30);
 const POLL: Duration = Duration::from_millis(200);
-const WATCH_POLL: Duration = Duration::from_millis(500);
+/// Idle probing walks `deps/`, so it runs far less often than `POLL`.
+const IDLE_POLL: Duration = Duration::from_secs(2);
+const WATCH_POLL: Duration = Duration::from_secs(2);
+/// Every Nth watch poll does a full per-file scan (~30s) to catch in-place rewrites.
+const FULL_SCAN_EVERY: u32 = 15;
+/// Packing threads for the background daemon; it must stay unobtrusive.
+const DAEMON_THREADS: u32 = 2;
 const ESRCH: i32 = 3;
 
+/// Drop CPU and I/O priority so the daemon never competes with foreground work.
+/// Threads spawned later inherit both, so this runs before any worker starts.
+#[cfg(target_os = "linux")]
+fn be_nice() {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+        fn syscall(num: i64, ...) -> i64;
+    }
+    #[cfg(target_arch = "x86_64")]
+    const SYS_IOPRIO_SET: i64 = 251;
+    #[cfg(target_arch = "aarch64")]
+    const SYS_IOPRIO_SET: i64 = 30;
+    // SAFETY: both calls only adjust this process's own scheduling hints.
+    unsafe {
+        setpriority(0, 0, 19);
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        syscall(SYS_IOPRIO_SET, 1i64, 0i64, 3i64 << 13); // IOPRIO_CLASS_IDLE
+    }
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn be_nice() {
+    unsafe extern "C" {
+        fn setpriority(which: i32, who: u32, prio: i32) -> i32;
+    }
+    // SAFETY: only adjusts this process's own scheduling hints.
+    unsafe {
+        setpriority(0, 0, 19);
+        // macOS: PRIO_DARWIN_PROCESS + PRIO_DARWIN_BG also throttles disk I/O.
+        #[cfg(target_os = "macos")]
+        setpriority(4, 0, 0x1000);
+    }
+}
+
+#[cfg(windows)]
+fn be_nice() {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> isize;
+        fn SetPriorityClass(process: isize, class: u32) -> i32;
+    }
+    const PROCESS_MODE_BACKGROUND_BEGIN: u32 = 0x0010_0000; // CPU + I/O + memory
+    const IDLE_PRIORITY_CLASS: u32 = 0x40;
+    // SAFETY: only adjusts the current process's own priority class.
+    unsafe {
+        let me = GetCurrentProcess();
+        if SetPriorityClass(me, PROCESS_MODE_BACKGROUND_BEGIN) == 0 {
+            SetPriorityClass(me, IDLE_PRIORITY_CLASS);
+        }
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn be_nice() {}
+
 pub fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
+    if !f.detach() {
+        be_nice();
+    }
     let idle = Duration::from_secs(a.idle.unwrap_or(DEFAULT_IDLE_SECS));
     if f.detach() {
         return detach(t, profile, a, idle, f);
@@ -46,7 +110,7 @@ pub fn daemon_cmd(t: &Path, profile: &str, a: &Args, f: &Flags) -> ExitCode {
         if !f.quiet() {
             eprintln!(
                 "cargo-compact: dry run; would pack{}{} for {}",
-                if f.swap() { " and swap" } else { "" },
+                if f.daemon_swap() { " and swap" } else { "" },
                 a.wait_pid
                     .map(|p| format!(" after pid {p}"))
                     .unwrap_or_default(),
@@ -106,16 +170,16 @@ fn run_once(t: &Path, profile: &str, a: &Args, f: &Flags) {
             rep.removed_bytes as f64 / MIB
         );
     }
-    let threads = a.threads.unwrap_or_else(default_threads);
+    let threads = a.threads.unwrap_or(DAEMON_THREADS);
     let level = a.level.unwrap_or_default();
     let res = if f.shared() || store::shared_enabled() {
         if let Some(store_dir) = store::default_store_dir() {
-            store::pack_shared(t, &store_dir, level, threads, f.swap()).map(|_| ())
+            store::pack_shared(t, &store_dir, level, threads, f.daemon_swap()).map(|_| ())
         } else {
-            pack(t, level, threads, f.swap()).map(|_| ())
+            pack(t, level, threads, f.daemon_swap()).map(|_| ())
         }
     } else {
-        pack(t, level, threads, f.swap()).map(|_| ())
+        pack(t, level, threads, f.daemon_swap()).map(|_| ())
     };
     match res {
         Ok(()) => {}
@@ -138,6 +202,13 @@ fn activity_stamp(t: &Path, profile: &str) -> (bool, Option<SystemTime>) {
     (exists, mtime)
 }
 
+/// One `stat` of `deps/`: its mtime moves whenever a build adds or renames
+/// an artifact, so watch mode needn't stat every file each poll.
+fn deps_dir_mtime(t: &Path, profile: &str) -> Option<SystemTime> {
+    let deps = t.join(paths::profile_dir(profile)).join("deps");
+    std::fs::metadata(deps).ok()?.modified().ok()
+}
+
 fn newest_entry_mtime(t: &Path) -> Option<SystemTime> {
     let mut newest: Option<SystemTime> = None;
     for e in std::fs::read_dir(t).ok()?.flatten() {
@@ -151,13 +222,26 @@ fn newest_entry_mtime(t: &Path) -> Option<SystemTime> {
 }
 
 fn wait_for_change(t: &Path, profile: &str, prev: (bool, Option<SystemTime>)) {
+    // Cheap probe: one stat of `deps/`, catches added or renamed artifacts.
+    // Full probe: stats every file, catches in-place overwrites; run rarely.
+    let dir_prev = deps_dir_mtime(t, profile);
+    let mut until_full = FULL_SCAN_EVERY;
     loop {
         std::thread::sleep(WATCH_POLL);
         if !t.is_dir() {
             continue;
         }
-        let now = activity_stamp(t, profile);
-        if now != prev || !has_archive(t) {
+        until_full -= 1;
+        if deps_dir_mtime(t, profile) != dir_prev {
+            return;
+        }
+        if until_full == 0 {
+            until_full = FULL_SCAN_EVERY;
+            if activity_stamp(t, profile) != prev {
+                return;
+            }
+        }
+        if !has_archive(t) {
             return;
         }
     }
@@ -194,23 +278,33 @@ fn wait_for_exit(_pid: u32) -> bool {
 }
 
 fn wait_idle(t: &Path, profile: &str, idle: Duration, f: &Flags) -> bool {
-    let budget = if f.watch() { SETTLE * 40 } else { SETTLE };
-    let deadline = Instant::now() + budget;
+    let settle = if f.watch() { SETTLE * 40 } else { SETTLE };
     let quiet_for = idle.max(POLL * 2);
+    // Long idle windows need no fast polling; each probe walks `deps/`.
+    let poll = (quiet_for / 30).clamp(IDLE_POLL, Duration::from_secs(30));
+    let window = quiet_for + settle;
+    let mut seen = paths::deps_mtime(t, profile);
+    let mut deadline = Instant::now() + window;
     loop {
         if idle_for(t, profile, quiet_for) {
             return true;
+        }
+        // Activity slides the deadline, so a long idle wait survives builds.
+        let now_seen = paths::deps_mtime(t, profile);
+        if now_seen != seen {
+            seen = now_seen;
+            deadline = Instant::now() + window;
         }
         if Instant::now() >= deadline {
             if !f.quiet() {
                 eprintln!(
                     "cargo-compact: tree still busy after {}s, skipping",
-                    budget.as_secs()
+                    window.as_secs()
                 );
             }
             return false;
         }
-        std::thread::sleep(POLL);
+        std::thread::sleep(poll);
     }
 }
 
@@ -263,8 +357,8 @@ fn detach(t: &Path, profile: &str, a: &Args, idle: Duration, f: &Flags) -> ExitC
     if f.quiet() {
         cmd.arg("--quiet");
     }
-    if f.swap() {
-        cmd.arg("--swap");
+    if !f.daemon_swap() {
+        cmd.arg("--keep");
     }
     if f.shared() {
         cmd.arg("--shared");

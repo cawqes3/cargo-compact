@@ -55,8 +55,8 @@ Turn on cross-worktree deduplication and tune multi-agent reclaim concurrency:
 export CARGO_COMPACT_SHARED=1
 # Optional custom cache path (default: $XDG_CACHE_HOME/cargo-compact or ~/.cache/cargo-compact)
 # export CARGO_COMPACT_STORE=/fast/nvme/cargo-compact-store
-# Optional grace period (secs) before shim reclaims target/ after cargo exits (default: 0)
-# export CARGO_COMPACT_IDLE=60
+# Optional grace period (secs) before shim reclaims target/ after cargo exits (default: 1800)
+# export CARGO_COMPACT_IDLE=600
 # Optional cap on concurrent shared-store packers across agents (default: 2, range: 1..16)
 # export CARGO_COMPACT_MAX_PACKERS=2
 ```

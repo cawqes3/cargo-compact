@@ -28,6 +28,7 @@ impl Flags {
     pub const WATCH: u8 = 1 << 4;
     pub const QUIET: u8 = 1 << 5;
     pub const SHARED: u8 = 1 << 6;
+    pub const KEEP: u8 = 1 << 7;
 
     #[inline]
     pub fn has(self, bit: u8) -> bool {
@@ -46,6 +47,12 @@ impl Flags {
     #[inline]
     pub fn swap(self) -> bool {
         self.has(Self::SWAP)
+    }
+    /// The daemon frees `target/` after packing unless `--keep` is given:
+    /// holding the archive and the raw tree together costs more disk than stock cargo.
+    #[inline]
+    pub fn daemon_swap(self) -> bool {
+        !self.has(Self::KEEP)
     }
     #[inline]
     pub fn json(self) -> bool {
@@ -95,6 +102,7 @@ pub fn parse(argv: impl Iterator<Item = String>) -> Result<Parsed, String> {
             "-V" | "--version" => return Ok(Parsed::Version),
             "--dry-run" => flags.set(Flags::DRY_RUN),
             "--swap" => flags.set(Flags::SWAP),
+            "--keep" => flags.set(Flags::KEEP),
             "--json" => flags.set(Flags::JSON),
             "--detach" => flags.set(Flags::DETACH),
             "--watch" => flags.set(Flags::WATCH),

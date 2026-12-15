@@ -30,6 +30,7 @@ FLAGS:
   --idle <secs>      daemon idle threshold, default 900
   --dry-run          report only, change nothing
   --swap             (pack) delete target/ after a successful pack
+  --keep             (daemon) keep target/ after packing; the daemon deletes it by default
   --shared           use the shared content-addressed blob store
   --json             machine-readable single line on stdout
   --detach           (daemon) fork off, logging stderr to .cargo-compact/
@@ -40,7 +41,7 @@ FLAGS:
 ENV:
   CARGO_COMPACT_SHARED=1         enable shared CAS blob store for shim/daemon
   CARGO_COMPACT_STORE=<dir>      shared store root (default OS cache dir)
-  CARGO_COMPACT_IDLE=<secs>      shim background reclaim delay (default 0)
+  CARGO_COMPACT_IDLE=<secs>      shim background reclaim delay (default 1800)
   CARGO_COMPACT_MAX_PACKERS=<n>  max concurrent shared-store packers (default 2, 1..16)
   CARGO_COMPACT_GEN_WINDOW_SECS=<n>  sweep keeps generations within n s of newest (default 3600)
   CARGO_COMPACT_DISABLE=1        bypass shim, restore, and build.rs hook

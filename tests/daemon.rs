@@ -189,7 +189,7 @@ fn daemon_watch_repacks_after_subsequent_change() {
     fs::write(&first, b"one").unwrap();
 
     let child = base_cmd()
-        .args(["daemon", "--watch", "--idle", "0", "--target-dir"])
+        .args(["daemon", "--watch", "--idle", "0", "--keep", "--target-dir"])
         .arg(&target)
         .spawn()
         .unwrap();
